@@ -1056,6 +1056,19 @@ function monthEndDate(key){
   const d = new Date(Date.UTC(y, m, 0));
   return d.toISOString().slice(0,10);
 }
+// The month a Coaching Call covers: what the coach picked, else the call date's month.
+const callMonthOf = n => n.for_month || (n.note_date||'').slice(0,7);
+// Month picker options for logging a call: this month back through the last 12, newest first.
+function callMonthOptions(selected){
+  const out = []; let [y, m] = TODAY.slice(0,7).split('-').map(Number);
+  for(let i = 0; i < 13; i++){ const k = `${y}-${String(m).padStart(2,'0')}`; out.push(`<option value="${k}" ${k===selected?'selected':''}>${monthLabel(k)}</option>`); m--; if(!m){ m = 12; y--; } }
+  return out.join('');
+}
+// A call can count toward the month it was made in or an earlier one, never a later one.
+function checkCallMonth(forKey, date){
+  if(forKey && date && forKey > date.slice(0,7)){ uiAlert(`A call made on ${fmt(date)} can't count toward ${monthLabel(forKey)} — that month hadn't started yet. Change the call date or the month.`); return false; }
+  return true;
+}
 function callRow(r){
   const forKey = r.missed || r.due;
   const late = !!r.missed;
@@ -1084,13 +1097,15 @@ function callsOwedPanel(t){
   </div>`;
 }
 /* Quick-log straight from Today, so a coach clearing the panel never has to leave it.
- * The date defaults to the end of the month being logged — a call logged for a closed
- * month has to sit inside that month to count toward it. */
+ * The month comes from the row (e.g. November's missed call) and the call date is the real
+ * date it happened — November's call made on Dec 1 still counts toward November. */
 function logCallDlg(clientId, clientName, forKey){
-  const dflt = forKey === TODAY.slice(0,7) ? TODAY : monthEndDate(forKey);
   openDlg(`<h3>Log coaching call</h3>
-    <p class="small" style="color:var(--muted)">${esc(clientName)} · counts toward <b>${monthLabel(forKey)}</b></p>
-    <label>Call date</label><input type="date" id="lcDate" value="${dflt}" style="width:160px">
+    <p class="small" style="color:var(--muted)">${esc(clientName)}</p>
+    <div style="display:flex;gap:10px;flex-wrap:wrap">
+      <div><label>Counts toward</label><select id="lcFor" style="width:160px">${callMonthOptions(forKey)}</select></div>
+      <div><label>Call date</label><input type="date" id="lcDate" value="${TODAY}" max="${TODAY}" style="width:160px"></div>
+    </div>
     <label>What was covered ${micBtn('lcBody')}</label>
     <textarea id="lcBody" rows="3" style="width:100%;box-sizing:border-box" placeholder="Who you spoke with, what you covered, anything to follow up…"></textarea>
     <p class="small" style="color:var(--muted)">Open the client's page if you need to tag a specific store.</p>
@@ -1099,11 +1114,13 @@ function logCallDlg(clientId, clientName, forKey){
 }
 async function saveQuickCall(clientId){
   const note_date = ($('#lcDate')||{}).value || TODAY;
+  const for_month = ($('#lcFor')||{}).value || note_date.slice(0,7);
   const body = (($('#lcBody')||{}).value || '').trim();
   if(!body){ uiAlert('Add a line about the call first'); return; }
+  if(!checkCallMonth(for_month, note_date)) return;
   if(window._rec){ try{window._rec.stop()}catch(e){} window._rec=null; }
   try{
-    await api('POST','/api/clients/'+clientId+'/notes', { note_date, note_type: 'Coaching Call', body });
+    await api('POST','/api/clients/'+clientId+'/notes', { note_date, for_month, note_type: 'Coaching Call', body });
     closeDlg(); toast('Call logged');
     if($('#todayOut')) await loadToday();
     if($('#monthEndOut')) await loadMonthEnd();
@@ -3816,7 +3833,7 @@ function coachProfileView(data){
         <div style="display:flex;gap:6px;flex-wrap:wrap">${['',...types].map(t=>`<button class="btn tiny ${nf===t?'primary':''}" onclick="st.cpNoteType='${t}';setCpTab('notes')">${t||'All'}</button>`).join('')}</div></h2>
       <p class="small" style="margin-bottom:8px">Everything ${esc(coach.name)} has written, newest first.</p>` +
       (shown.length ? shown.map(n=>`<div class="duecard" style="padding:12px 14px">
-        <div class="meta"><b>${fmt(n.note_date)} — ${n.note_type==='Coaching Call'?'🎧 Coaching call':esc(n.note_type)}</b> · ${clientLink(n.client_name, n.client_id)}${n.store?` <span class="pill" style="background:#e9f0fb;color:#1d4f91">🏬 ${esc(n.store)}</span>`:''}${n.source==='keap'?' <span class="pill" style="background:#e2f0f0;color:#2a6a6a">via Keap</span>':''}</div>
+        <div class="meta"><b>${fmt(n.note_date)} — ${n.note_type==='Coaching Call'?'🎧 Coaching call':esc(n.note_type)}${n.note_type==='Coaching Call' && n.for_month && n.for_month !== (n.note_date||'').slice(0,7) ? ` (for ${monthLabel(n.for_month)})` : ''}</b> · ${clientLink(n.client_name, n.client_id)}${n.store?` <span class="pill" style="background:#e9f0fb;color:#1d4f91">🏬 ${esc(n.store)}</span>`:''}${n.source==='keap'?' <span class="pill" style="background:#e2f0f0;color:#2a6a6a">via Keap</span>':''}</div>
         <div style="margin-top:6px;white-space:pre-wrap;font-size:15px;line-height:1.5">${esc(n.body)}</div>
       </div>`).join('') : `<p>No notes${nf?` of type "${esc(nf)}"`:''} yet.</p>`) + `</div>`;
   }
@@ -3902,7 +3919,15 @@ async function doDeleteClient(clientId, clientName){
 const MONTHS_SHORT = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 function callsYear(){ return st.callsYear || +TODAY.slice(0,4); }
 function setCallsYear(y){ st.callsYear = y; st.callsMonth = null; rerenderCalls(); }
-function setCallsMonth(m){ st.callsMonth = (st.callsMonth === m) ? null : m; rerenderCalls(); }
+function setCallsMonth(m){
+  st.callsMonth = (st.callsMonth === m) ? null : m;
+  // Clicking a month also picks it as the month the next call counts toward (past and
+  // current months only — a call can't count toward a month that hasn't started).
+  const k = `${callsYear()}-${String(m+1).padStart(2,'0')}`;
+  if(st.callsMonth !== null && k <= TODAY.slice(0,7)) st.callsFor = k;
+  rerenderCalls();
+}
+function setCallsFor(k){ st.callsFor = k || null; rerenderCalls(); }
 function setCallsStoreFilter(name){ st.callsStoreFilter = name; rerenderCalls(); }
 function rerenderCalls(){
   const el = $('#coachingCallsPanel'); if(!el) return;
@@ -3911,9 +3936,10 @@ function rerenderCalls(){
 function coachingCallsPanel(client, notes){
   const year = callsYear();
   const calls = notes.filter(n => n.note_type === 'Coaching Call');
-  const inYear = calls.filter(n => (n.note_date||'').slice(0,4) === String(year));
+  // Calls are bucketed by the month they COUNT TOWARD (picked when logging), not the call date.
+  const inYear = calls.filter(n => callMonthOf(n).slice(0,4) === String(year));
   const byMonth = Array.from({length:12}, () => []);
-  inYear.forEach(n => { const m = +(n.note_date||'').slice(5,7) - 1; if(m >= 0 && m < 12) byMonth[m].push(n); });
+  inYear.forEach(n => { const m = +callMonthOf(n).slice(5,7) - 1; if(m >= 0 && m < 12) byMonth[m].push(n); });
   // A completed visit with notes in a month counts as that month's touchpoint too.
   const visitsByMonth = Array.from({length:12}, () => 0);
   for(const v of ((st.clientProfile && st.clientProfile.visits) || [])){
@@ -3925,7 +3951,14 @@ function coachingCallsPanel(client, notes){
   }
   const isCovered = m => byMonth[m].length > 0 || visitsByMonth[m] > 0;
   const curY = +TODAY.slice(0,4), curM = +TODAY.slice(5,7) - 1;
-  const years = [...new Set(calls.map(n => +(n.note_date||'').slice(0,4)).filter(Boolean).concat([curY]))].sort((a,b)=>b-a);
+  const years = [...new Set(calls.map(n => +callMonthOf(n).slice(0,4)).filter(Boolean).concat([curY]))].sort((a,b)=>b-a);
+  // The month a new call will count toward: the tile the coach clicked; otherwise last month
+  // in the first days of a new month if it's still uncovered (November's call made Dec 1–9),
+  // else this month.
+  const curKey = TODAY.slice(0,7);
+  const prevKey = (() => { let [yy, mm] = curKey.split('-').map(Number); mm--; if(!mm){ mm = 12; yy--; } return `${yy}-${String(mm).padStart(2,'0')}`; })();
+  const prevCovered = calls.some(n => callMonthOf(n) === prevKey) || ((st.clientProfile && st.clientProfile.visits) || []).some(v => v.completed && ((v.notes_wins||'').trim() || (v.notes_issues||'').trim() || (v.notes_focus||'').trim() || (v.notes_commitments||'').trim()) && (v.completed_date || v.scheduled_week || v.cal_week || v.due || '').slice(0,7) === prevKey);
+  const forKey = st.callsFor || (+TODAY.slice(8,10) < 10 && !prevCovered ? prevKey : curKey);
 
   // Coverage: months up to and including the current one that have at least one call.
   const monthsElapsed = year < curY ? 12 : year > curY ? 0 : curM + 1;
@@ -3969,32 +4002,37 @@ function coachingCallsPanel(client, notes){
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:14px">${MONTHS_SHORT.map((_,m)=>cell(m)).join('')}</div>
     ${storeChips}
     <div class="controls" style="margin-bottom:6px;align-items:flex-start">
-      <div><label style="margin:0 0 3px;display:block">Call date</label><input type="date" id="callDate" value="${TODAY}" style="width:150px"></div>
+      <div><label style="margin:0 0 3px;display:block">Counts toward</label><select id="callFor" onchange="setCallsFor(this.value)" style="width:150px;${forKey < curKey ? 'border-color:var(--warn)' : ''}">${callMonthOptions(forKey)}</select></div>
+      <div><label style="margin:0 0 3px;display:block">Call date</label><input type="date" id="callDate" value="${st.callsDate || TODAY}" max="${TODAY}" onchange="st.callsDate=this.value" style="width:150px"></div>
       ${stores.length ? `<div><label style="margin:0 0 3px;display:block">Store</label><select id="callStore" style="min-width:170px"><option value="">— whole group —</option>${stores.map(s=>`<option ${st.callsStore===s?'selected':''}>${esc(s)}</option>`).join('')}</select></div>` : ''}
-      <div style="flex:1;min-width:240px"><label style="margin:0 0 3px;display:block">What was covered ${micBtn('callBody')}</label><textarea id="callBody" rows="2" style="width:100%;box-sizing:border-box" placeholder="Who you spoke with, what you covered, anything to follow up…"></textarea></div>
+      <div style="flex:1;min-width:240px"><label style="margin:0 0 3px;display:block">What was covered ${micBtn('callBody')}</label><textarea id="callBody" rows="2" style="width:100%;box-sizing:border-box" oninput="st.callsDraft=this.value" placeholder="Who you spoke with, what you covered, anything to follow up…">${esc(st.callsDraft||'')}</textarea></div>
     </div>
-    <div class="dlgrow" style="margin-bottom:12px"><button class="btn primary" onclick="saveCoachingCall(${client.id})">Log call</button></div>
+    <div class="dlgrow" style="margin-bottom:12px;align-items:center"><button class="btn primary" onclick="saveCoachingCall(${client.id})">Log call for ${monthLabel(forKey)}</button>${forKey < curKey ? `<span class="small" style="color:var(--warn)">Logging a call for an earlier month — pick the month on the strip or in "Counts toward".</span>` : ''}</div>
     <div>${listed.length ? listed.map(n => clientNoteCard(client.id, n)).join('') : `<p class="small">No coaching calls logged for ${st.callsMonth != null ? MONTHS_SHORT[st.callsMonth] + ' ' : ''}${year}${st.callsStoreFilter ? ' at ' + esc(st.callsStoreFilter) : ''}.</p>`}</div>
   </div>`;
 }
 async function saveCoachingCall(clientId){
   const note_date = ($('#callDate')||{}).value || TODAY;
+  const for_month = ($('#callFor')||{}).value || note_date.slice(0,7);
   const body = (($('#callBody')||{}).value || '').trim();
   const store = (($('#callStore')||{}).value || '').trim();
   if(!body){ uiAlert('Add a line about the call first'); return; }
+  if(!checkCallMonth(for_month, note_date)) return;
   if(window._rec){ try{window._rec.stop()}catch(e){} window._rec=null; }
-  await api('POST','/api/clients/'+clientId+'/notes', { note_date, note_type: 'Coaching Call', body, store });
-  toast(store ? `Call logged — ${store}` : 'Call logged');
+  try{ await api('POST','/api/clients/'+clientId+'/notes', { note_date, for_month, note_type: 'Coaching Call', body, store }); }
+  catch(e){ return uiAlert(e.message || 'Could not log the call'); }
+  toast(`Call logged for ${monthLabel(for_month)}${store ? ' — ' + store : ''}`);
   // Keep the store selected: a coach logging several calls in a row is usually working
   // through one rooftop at a time.
   st.callsStore = store || null;
-  st.callsYear = +note_date.slice(0,4); st.callsMonth = null;
+  st.callsYear = +for_month.slice(0,4); st.callsMonth = null; st.callsFor = null; st.callsDate = null; st.callsDraft = '';
   await loadClientProfile(clientId);
 }
 
 function clientNoteCard(clientId, n){
   const typeLabel = n.note_type === 'LID' ? 'LID note <span class="small">(legacy)</span>' : n.note_type === 'Coaching Call' ? '🎧 Coaching call' : 'Note';
-  const title = `${fmt(n.note_date)} — ${typeLabel}`;
+  const late = n.note_type === 'Coaching Call' && n.for_month && n.for_month !== (n.note_date||'').slice(0,7);
+  const title = `${fmt(n.note_date)} — ${typeLabel}${late ? ` <span class="pill" style="background:#fdeecd;color:#8a5b06" title="Made on ${esc(fmt(n.note_date))}, counts toward ${monthLabel(n.for_month)}">for ${monthLabel(n.for_month)}</span>` : ''}`;
   const isAdmin = D.user.role === 'admin';
   const editedTag = n.edited ? ` <span class="small">(edited ${n.edited.slice(0,16).replace('T',' ')})</span>` : '';
   const keapTag = n.source === 'keap' ? ` <span class="pill" style="background:#e2f0f0;color:#2a6a6a">via Keap</span>` : '';
@@ -4066,7 +4104,8 @@ function editNoteDlg(clientId, noteId){
   openDlg(`<h3>Edit note</h3>
     <label>Date</label><input type="date" id="enDate" value="${n.note_date}">
     <label>Type</label><select id="enType"><option ${n.note_type==='Coaching Call'?'selected':''}>Coaching Call</option><option ${n.note_type==='General'?'selected':''}>General</option>${n.note_type==='LID'?'<option selected>LID</option>':''}</select>
-    <p class="small" style="color:var(--muted);margin-top:2px">Moving a note to "Coaching Call" counts it toward that month's call coverage.</p>
+    <label>Counts toward month <span class="small">(coaching calls only)</span></label><input type="month" id="enFor" value="${n.for_month || (n.note_date||'').slice(0,7)}" style="width:170px">
+    <p class="small" style="color:var(--muted);margin-top:2px">A coaching call counts toward this month's coverage, whatever its date.</p>
     ${clientStoreOptions().length ? `<label>Store</label><select id="enStore"><option value="">— whole group —</option>${clientStoreOptions().map(s=>`<option ${n.store===s?'selected':''}>${esc(s)}</option>`).join('')}</select>` : ''}
     <label>Note</label><textarea id="enBody" rows="4" style="width:100%;box-sizing:border-box">${esc(n.body)}</textarea>
     <div class="dlgrow"><button class="btn" onclick="closeDlg()">Cancel</button>
@@ -4076,6 +4115,7 @@ async function saveEditedNote(clientId, noteId){
   const body = $('#enBody').value.trim();
   if(!body){ uiAlert('Note cannot be empty'); return; }
   const patch = { body, note_date: $('#enDate').value, note_type: $('#enType').value };
+  if($('#enFor')){ patch.for_month = $('#enFor').value; if(patch.note_type === 'Coaching Call' && !checkCallMonth(patch.for_month, patch.note_date)) return; }
   if($('#enStore')) patch.store = $('#enStore').value;
   await api('PATCH',`/api/clients/${clientId}/notes/${noteId}`, patch);
   closeDlg(); toast('Note updated');
@@ -4333,7 +4373,7 @@ function renderMonthEnd(){
     `<tr style="border-top:2px solid var(--ink)"><td></td><td><b>Total</b></td><td class="num">${new Set(rev.flatMap(t=>t.rows.map(x=>x.client_id))).size}</td><td class="num">${rev.reduce((s,t)=>s+t.rows.length,0)}</td><td class="num"><b>${fmtMoney(revTotal)}</b></td><td class="num">100%</td><td></td></tr></table></div>`;
 
   h += `<div class="panel">${H('Coaching calls · '+monthLabel(p), `${cd} of ${calls.length} logged`)}
-    <p class="small" style="margin-bottom:8px">One touchpoint per client with an active contract per month. ✓ = a Coaching Call note dated in ${monthLabel(p)}, or a completed visit with notes in ${monthLabel(p)}. Click a column to sort.</p>
+    <p class="small" style="margin-bottom:8px">One touchpoint per client with an active contract per month. ✓ = a Coaching Call logged for ${monthLabel(p)} (whatever day it was made), or a completed visit with notes in ${monthLabel(p)}. Click a column to sort.</p>
     <div style="max-height:420px;overflow:auto"><table style="width:100%"><tr>${th('calls','doneN','')}${th('calls','client','Client')}${th('calls','team','Team')}${th('calls','coach','Coach')}${th('calls','last','Logged')}<th></th></tr>` +
     calls.map(c=>`<tr><td>${tick(c.done)}</td><td>${clientLink(c.client, c.client_id)}</td><td class="small">${esc(c.team||'—')}</td><td class="small">${esc(c.coach||'—')}</td>
       <td class="small">${c.done ? `${c.covered_by==='visit' ? '<span class="pill" style="background:#e2f4ea;color:#186b45">via visit</span> ' : c.covered_by==='both' ? 'call + visit · ' : (c.calls>1?c.calls+' calls · ':'')}last ${fmt(c.last)}` : '<span style="color:var(--bad)">none</span>'}</td>

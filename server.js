@@ -968,7 +968,8 @@ route('PUT', /^\/api\/settings\/notes-tracked-from$/, ['admin'], (req, res, m, b
 /* ----- Monthly coaching calls owed -----
  * Every active client gets one coaching call a month, whether or not a visit happens
  * (see the Coaching Calls panel on the client profile). A call is a client_notes row of
- * type 'Coaching Call'; the month it counts for is its note_date, not when it was typed.
+ * type 'Coaching Call'; the month it counts for is its for_month (picked by the coach when
+ * logging — November's call made on Dec 1 still covers November), else its note_date's month.
  *
  * Ownership is clients.assigned_coach_id — explicit, not inferred from who happened to
  * visit last. Clients with no assigned coach can't be owed by anyone, so they're reported
@@ -978,6 +979,8 @@ route('PUT', /^\/api\/settings\/notes-tracked-from$/, ['admin'], (req, res, m, b
  * panel isn't 20 red rows every 1st. Last month counts as missed once it has closed.
  * Nothing is owed for a month that ended before the client started billing. */
 const CALLS_DUE_FROM_DAY = 10;
+// The month a Coaching Call note covers. Use with the table aliased as n.
+const CALL_MONTH_SQL = "COALESCE(NULLIF(n.for_month,''), substr(n.note_date,1,7))";
 /* A month's coaching-call obligation is satisfied by EITHER a Coaching Call note dated in
    the month OR a completed visit with notes in the month (Mike, 2026-09-18: a coach who was
    in the building and wrote it up has spoken to the client). Same rule on Today, the coach
@@ -1014,8 +1017,8 @@ function callsOwed(today, { coachId = null, team = null, unassigned = false } = 
   const rows = db.prepare(`
     SELECT cl.id AS client_id, cl.name AS client, cl.billing_start, cl.notice_given_date, cl.paid_through_date, cl.final_optout,
       (SELECT MAX(n.note_date) FROM client_notes n WHERE n.client_id=cl.id AND n.note_type='Coaching Call') AS last_call,
-      (SELECT COUNT(*) FROM client_notes n WHERE n.client_id=cl.id AND n.note_type='Coaching Call' AND substr(n.note_date,1,7)=?) AS calls_this_month,
-      (SELECT COUNT(*) FROM client_notes n WHERE n.client_id=cl.id AND n.note_type='Coaching Call' AND substr(n.note_date,1,7)=?) AS calls_last_month,
+      (SELECT COUNT(*) FROM client_notes n WHERE n.client_id=cl.id AND n.note_type='Coaching Call' AND ${CALL_MONTH_SQL}=?) AS calls_this_month,
+      (SELECT COUNT(*) FROM client_notes n WHERE n.client_id=cl.id AND n.note_type='Coaching Call' AND ${CALL_MONTH_SQL}=?) AS calls_last_month,
       ${VISIT_NOTED_IN_MONTH_SQL} AS visits_this_month,
       ${VISIT_NOTED_IN_MONTH_SQL} AS visits_last_month
     FROM clients cl
@@ -1090,7 +1093,7 @@ route('GET', /^\/api\/admin\/month-end\/(\d{4}-\d{2})$/, ['admin','lead'], (req,
       rows: t.rows.sort((a,b) => (b.price||0) - (a.price||0) || a.client.localeCompare(b.client)) }))
     .sort((a,b) => b.revenue - a.revenue);
 
-  // --- Coaching calls: every client active in the month; done = a Coaching Call note dated in the month
+  // --- Coaching calls: every client active in the month; done = a Coaching Call note for the month (for_month, else its date)
   const clients = db.prepare(`
     SELECT cl.id, cl.name, cl.billing_start, cl.notice_given_date, cl.paid_through_date, cl.final_optout FROM clients cl
     WHERE cl.deleted_at IS NULL AND (cl.archived_at IS NULL OR substr(cl.archived_at,1,10) > ?)
@@ -1098,7 +1101,7 @@ route('GET', /^\/api\/admin\/month-end\/(\d{4}-\d{2})$/, ['admin','lead'], (req,
                  AND COALESCE(c.start_date,'0000') <= ?
                  AND (c.status='active' OR (c.status='cancelled' AND substr(COALESCE(c.cancelled_at,''),1,10) > ?)))
     ORDER BY cl.name`).all(end, end, end);
-  const callQ = db.prepare(`SELECT COUNT(*) n, MAX(note_date) last FROM client_notes WHERE client_id=? AND note_type='Coaching Call' AND note_date BETWEEN ? AND ?`);
+  const callQ = db.prepare(`SELECT COUNT(*) n, MAX(n.note_date) last FROM client_notes n WHERE n.client_id=? AND n.note_type='Coaching Call' AND ${CALL_MONTH_SQL}=?`);
   const visitQ = db.prepare(`SELECT COUNT(*) n, MAX(COALESCE(v.completed_date, v.scheduled_week, v.cal_week, v.due)) last FROM visits v
     WHERE v.client_id=? AND v.completed=1 AND NOT (${NOTES_EMPTY_SQL}) AND COALESCE(v.completed_date, v.scheduled_week, v.cal_week, v.due) BETWEEN ? AND ?`);
   const calls = [];
@@ -1107,7 +1110,7 @@ route('GET', /^\/api\/admin\/month-end\/(\d{4}-\d{2})$/, ['admin','lead'], (req,
     if(windDownExempt(cl, period)) continue; // winding down — no call owed this month
     const owner = clientOwnerForMonth(cl.id, period);
     if(teamFilter && owner.team !== teamFilter) continue;
-    const r = callQ.get(cl.id, start, end), vq = visitQ.get(cl.id, start, end);
+    const r = callQ.get(cl.id, period), vq = visitQ.get(cl.id, start, end);
     const done = r.n > 0 || vq.n > 0;
     calls.push({ client_id: cl.id, client: cl.name, team: owner.team || null, coach_id: owner.coach_id, coach: coachName(owner.coach_id), done, calls: r.n, visits: vq.n,
       covered_by: r.n && vq.n ? 'both' : r.n ? 'call' : vq.n ? 'visit' : null, last: [r.last, vq.last].filter(Boolean).sort().pop() || null });
@@ -1506,7 +1509,7 @@ route('GET', /^\/api\/coaches\/([\w-]+)\/profile$/, ['admin','lead','coach'], (r
     FROM visits v WHERE v.cal_coach=? AND v.completed=0 ORDER BY v.cal_week`).all(c.id);
   const completedThisYear = visitHistory.filter(v => (v.completed_date || v.scheduled_week || '').slice(0,4) === yr).length;
   const notes = db.prepare(`
-    SELECT n.id, n.client_id, cl.name AS client_name, n.note_date, n.note_type, n.body, n.store, n.author_name, n.author_email, n.source, n.visit_id
+    SELECT n.id, n.client_id, cl.name AS client_name, n.note_date, n.for_month, n.note_type, n.body, n.store, n.author_name, n.author_email, n.source, n.visit_id
     FROM client_notes n JOIN clients cl ON cl.id = n.client_id
     WHERE n.author_email IN (SELECT email FROM users WHERE coach_id=?)
     ORDER BY n.note_date DESC, n.id DESC LIMIT 300`).all(c.id);
@@ -3726,7 +3729,7 @@ route('GET', /^\/api\/clients\/(\d+)$/, ['admin','lead','sales','coach'], (req, 
     const visitsThisYear = visits.filter(v => v.due && +v.due.slice(0,4) === year);
     const completedThisYear = visitsThisYear.filter(v => v.completed).length;
     const assignedCoach = cl.assigned_coach_id ? getCoach(cl.assigned_coach_id) : null;
-    const notes = db.prepare(`SELECT id, note_date, note_type, author_name, body, wins, issues, focus, visit_id, source, store
+    const notes = db.prepare(`SELECT id, note_date, for_month, note_type, author_name, body, wins, issues, focus, visit_id, source, store
       FROM client_notes WHERE client_id=? ORDER BY note_date DESC, id DESC`).all(cl.id);
     const cm = clientCommitments(cl.id);
     const openCommitments = cm.open, doneCommitments = cm.done, droppedCommitments = cm.dropped;
@@ -4673,9 +4676,14 @@ route('POST', /^\/api\/clients\/(\d+)\/notes$/, ['admin','lead','sales','coach']
   const issues = body.issues ? String(body.issues).trim() : null;
   const focus = body.focus ? String(body.focus).trim() : null;
   const store = noteStore(cl.id, body.store);
-  const r = db.prepare('INSERT INTO client_notes(client_id,note_date,note_type,author_email,author_name,body,wins,issues,focus,store,created) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
-    .run(cl.id, noteDate, noteType, user.email, user.name, text, wins, issues, focus, store, new Date().toISOString());
-  log(user.email, 'client.note_add', { clientId: cl.id, name: cl.name, noteDate, noteType, store });
+  let forMonth = null;
+  if(noteType === 'Coaching Call'){
+    forMonth = /^\d{4}-\d{2}$/.test(body.for_month || '') ? body.for_month : noteDate.slice(0,7);
+    if(forMonth > noteDate.slice(0,7)) return err(res, 400, `A call made on ${noteDate} can't count toward ${forMonth} — that month hadn't started yet`);
+  }
+  const r = db.prepare('INSERT INTO client_notes(client_id,note_date,for_month,note_type,author_email,author_name,body,wins,issues,focus,store,created) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run(cl.id, noteDate, forMonth, noteType, user.email, user.name, text, wins, issues, focus, store, new Date().toISOString());
+  log(user.email, 'client.note_add', { clientId: cl.id, name: cl.name, noteDate, forMonth, noteType, store });
   send(res, 200, { ok: true, id: Number(r.lastInsertRowid) });
 });
 route('PATCH', /^\/api\/clients\/(\d+)\/notes\/(\d+)$/, ['admin'], (req, res, m, body, user) => {
@@ -4686,6 +4694,16 @@ route('PATCH', /^\/api\/clients\/(\d+)\/notes\/(\d+)$/, ['admin'], (req, res, m,
   if(body.note_date !== undefined){ if(!/^\d{4}-\d{2}-\d{2}$/.test(body.note_date)) return err(res, 400, 'bad date'); f.note_date = body.note_date; }
   if(body.note_type !== undefined){ if(!NOTE_TYPES.includes(body.note_type)) return err(res, 400, 'bad type'); f.note_type = body.note_type; }
   if(body.store !== undefined) f.store = noteStore(note.client_id, body.store);
+  if(body.for_month !== undefined){
+    const fm = String(body.for_month || '').trim();
+    if(fm && !/^\d{4}-\d{2}$/.test(fm)) return err(res, 400, 'bad month');
+    f.for_month = fm || null;
+  }
+  {
+    const type = f.note_type || note.note_type, date = f.note_date || note.note_date;
+    const fm = f.for_month !== undefined ? f.for_month : note.for_month;
+    if(type === 'Coaching Call' && fm && fm > date.slice(0,7)) return err(res, 400, `A call made on ${date} can't count toward ${fm} — that month hadn't started yet`);
+  }
   if(Object.keys(f).length){
     f.edited = new Date().toISOString();
     db.prepare(`UPDATE client_notes SET ${Object.keys(f).map(k=>k+'=?').join(',')} WHERE id=?`)

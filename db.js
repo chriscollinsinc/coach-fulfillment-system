@@ -228,6 +228,10 @@ CREATE INDEX IF NOT EXISTS icn_client ON client_notes(client_id);
 ensureColumn('client_notes', 'note_date', "TEXT NOT NULL DEFAULT ''");
 ensureColumn('client_notes', 'note_type', "TEXT NOT NULL DEFAULT 'Coaching Call'");
 ensureColumn('client_notes', 'edited', 'TEXT');
+/* 2026-12-01: the month a Coaching Call counts toward, chosen by the coach ('YYYY-MM').
+   Coaches often make November's call on December 1st — the call date stays the real date,
+   and for_month says which month it covers. NULL (older notes) = the call date's month. */
+ensureColumn('client_notes', 'for_month', 'TEXT');
 /* Final LID Stats (2026-11-03): the post-visit scorecard — the store's numbers for a
    baseline period ("Before") against the visit week ("After"). Six measures, kept as
    numbers; the difference is always computed (After − Before), never stored, so it
