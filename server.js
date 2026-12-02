@@ -2500,103 +2500,7 @@ route('POST', /^\/api\/admin\/team-mismatch-repair$/, ['admin'], (req, res, m, b
   log(user.email, 'admin.team_mismatch_repair', { fixed: rows.length, sample: rows.slice(0,20).map(r=>({ id:r.id, client:r.client, from:r.visit_team, to:r.coach_team })) });
   send(res, 200, { ok: true, fixed: rows.length });
 });
-route('GET', /^\/api\/admin\/duplicate-visits-audit$/, ['admin'], (req, res) => {
-  const dups = findDuplicateVisits();
-  const byContract = {};
-  for(const d of dups){
-    (byContract[d.contract_id] ||= { contractId: d.contract_id, clientId: d.client_id, client: d.client, program: d.program, duplicates: [] })
-      .duplicates.push({ visitId: d.dupId, cycle: d.cycle, due: d.dupDue });
-  }
-  send(res, 200, { count: dups.length, contracts: Object.values(byContract) });
-});
-route('POST', /^\/api\/admin\/duplicate-visits-cleanup$/, ['admin'], (req, res, m, body, user) => {
-  const dups = findDuplicateVisits();
-  const del = db.prepare('DELETE FROM visits WHERE id=?');
-  let deleted = 0;
-  const affected = new Set();
-  for(const d of dups){
-    del.run(d.dupId);
-    deleted++;
-    affected.add(`${d.client} (contract #${d.contract_id})`);
-  }
-  log(user.email, 'admin.duplicate_visits_cleanup', { deleted, affected: [...affected] });
-  send(res, 200, { ok: true, deleted, affectedContracts: [...affected] });
-});
 
-/* ===== Phantom contract cleanup (found via Suski Chevrolet Buick, generalized 2026-08-25) =====
- * Historical sheet imports created a brand-new, unpriced, Keap-unlinked contract shell
- * alongside a client's real contract instead of updating it, whenever a re-import didn't
- * recognize the existing one as the same client/program/start-date — the two rows have sat
- * side by side ever since. This finds every such pair still live and, on confirm, re-points
- * any visits sitting on the phantom onto the real contract first (so no history is lost),
- * then archives the phantom — never deletes it, fully reversible via unarchive below — so it
- * can never again be picked as a client's primary contract. Cases where BOTH rows in a group
- * are unpriced/unlinked (no single "real" row to prefer) are surfaced separately as
- * manualReview and are never auto-touched; those need a person to look at each one. Re-derives
- * the pair list server-side on both audit and cleanup — never trusts a client-submitted id
- * list — same safety pattern as the duplicate-visits audit/cleanup above. */
-function findPhantomContractPairs(){
-  const rows = db.prepare(`SELECT c.*, cl.name AS client_name FROM contracts c
-    JOIN clients cl ON cl.id=c.client_id WHERE cl.deleted_at IS NULL AND c.archived_at IS NULL`).all();
-  const byKey = {};
-  for(const c of rows){
-    if(!c.start_date) continue;
-    const k = c.client_id+'|'+(c.program||'')+'|'+c.start_date;
-    (byKey[k] ||= []).push(c);
-  }
-  const pairs = [], manualReview = [];
-  for(const group of Object.values(byKey)){
-    if(group.length < 2) continue;
-    const priced = group.filter(c => c.price != null && c.keap_subscription_id);
-    // Found live 2026-08-25 (Suski Chevrolet Buick, re-checked after the first cleanup
-    // pass): a shell isn't always unpriced. Suski still had a THIRD contract — same
-    // program, same start date as the real one, no Keap link, zero visits attached —
-    // but it happened to carry a price, so the original price==null requirement let it
-    // slide right through the first cleanup untouched. The real defining trait of a
-    // shell was never "no price," it's "no Keap link" (source='sheet' is what a past
-    // import leaves behind either way). Price is just usually absent on these, not
-    // always. Loosened to catch that case without changing anything else.
-    const shells = group.filter(c => !c.keap_subscription_id && c.source === 'sheet');
-    if(priced.length === 1 && shells.length >= 1 && priced.length + shells.length === group.length){
-      for(const shell of shells){
-        pairs.push({
-          clientId: priced[0].client_id, client: priced[0].client_name,
-          program: priced[0].program, startDate: priced[0].start_date,
-          realContractId: priced[0].id, realPrice: priced[0].price, realKeap: priced[0].keap_subscription_id,
-          shellContractId: shell.id,
-        });
-      }
-    } else {
-      manualReview.push({ clientId: group[0].client_id, client: group[0].client_name, program: group[0].program,
-        startDate: group[0].start_date, contractIds: group.map(c=>c.id) });
-    }
-  }
-  return { pairs, manualReview };
-}
-route('GET', /^\/api\/admin\/phantom-contracts-audit$/, ['admin'], (req, res) => {
-  const { pairs, manualReview } = findPhantomContractPairs();
-  send(res, 200, { count: pairs.length, pairs, manualReviewCount: manualReview.length, manualReview });
-});
-route('POST', /^\/api\/admin\/phantom-contracts-cleanup$/, ['admin'], (req, res, m, body, user) => {
-  const { pairs } = findPhantomContractPairs();
-  const moveVisits = db.prepare('UPDATE visits SET contract_id=? WHERE contract_id=?');
-  const archive = db.prepare('UPDATE contracts SET archived_at=?, archived_reason=? WHERE id=?');
-  const now = new Date().toISOString();
-  let archived = 0, visitsMoved = 0;
-  const affected = [];
-  db.exec('BEGIN');
-  try{
-    for(const p of pairs){
-      visitsMoved += moveVisits.run(p.realContractId, p.shellContractId).changes;
-      archive.run(now, `phantom duplicate of contract #${p.realContractId} (${p.client})`, p.shellContractId);
-      archived++;
-      affected.push(`${p.client} (contract #${p.shellContractId} → merged into #${p.realContractId})`);
-    }
-    db.exec('COMMIT');
-  }catch(e){ db.exec('ROLLBACK'); return err(res, 500, String(e && e.message || e)); }
-  log(user.email, 'admin.phantom_contracts_cleanup', { archived, visitsMoved, affected });
-  send(res, 200, { ok: true, archived, visitsMoved, affected });
-});
 route('POST', /^\/api\/contracts\/(\d+)\/unarchive$/, ['admin'], (req, res, m, body, user) => {
   const contract = db.prepare('SELECT * FROM contracts WHERE id=?').get(+m[1]);
   if(!contract) return err(res, 404, 'not found');
@@ -2643,13 +2547,6 @@ const RECON_ALIASES = {
   'm a g classic cdjr goldsboro':'m a g classic cdjrf of goldsboro',
   'm a g classic cdjr pineville':'m a g classic cdjr of south charlotte',
 };
-// Client ids the 2026 sheet resync must NEVER touch, confirmed by Mike (2026-08-24) —
-// "Mills -" (client 83) is the zero-price, no-real-history record that the rolling-
-// schedule bug resurrected with 29 phantom visits earlier this session; excluded here
-// (from the resync's own client-matching pool, not just from extra/carryover creation)
-// so no sheet label — now or after a future re-upload — can ever match it and place or
-// create a visit against it.
-const RECON_EXCLUDE_CLIENT_IDS = new Set([83]);
 /* Label → client matcher used by the sheet recon AND by Month-end to attach legacy
    "visit" calendar blocks to the client they belong to. Same rules as the recon audit. */
 function buildSheetLabelMatcher(){
@@ -2675,327 +2572,7 @@ function buildSheetLabelMatcher(){
     return null;
   };
 }
-function reconcileSheet2026(){
-  const y='2026', lo=y+'-01-01', hi=y+'-12-31', today=new Date().toISOString().slice(0,10);
-  const matchClient = buildSheetLabelMatcher();
-  const coaches = db.prepare("SELECT id,name FROM coaches").all();
-  const coachName = id => (coaches.find(c=>c.id===id)||{}).name || id || '—';
-  const blocks = db.prepare("SELECT coach_id, week, label FROM blocks WHERE (kind='visit' OR kind='visit_legacy') AND week>=? AND week<=? ORDER BY week").all(lo,hi);
-  const cyc = db.prepare("SELECT id,client_id,contract_id,program,cycle,due,completed,cal_week,cal_coach FROM visits WHERE due>=? AND due<=?").all(lo,hi);
-  const cycByClient={}; for(const v of cyc){ (cycByClient[v.client_id]=cycByClient[v.client_id]||[]).push(v); }
-  const byClient={}, unmatched=[];
-  for(const b of blocks){ const m=matchClient(b.label); if(!m){ unmatched.push({week:b.week, coach:coachName(b.coach_id), label:b.label}); continue; }
-    (byClient[m.id]=byClient[m.id]||{clientId:m.id, client:m.name, blocks:[]}).blocks.push(b); }
-  const dd=(a,b)=>Math.abs((Date.parse(a)-Date.parse(b))/864e5);
-  const plan=[];
-  for(const cid of Object.keys(byClient)){
-    const {client,blocks:bl}=byClient[cid];
-    const carry=bl.filter(b=>/carryover/i.test(b.label)).sort((a,b)=>a.week.localeCompare(b.week));
-    const normal=bl.filter(b=>!/carryover/i.test(b.label)).sort((a,b)=>a.week.localeCompare(b.week));
-    const cad=(cycByClient[cid]||[]).slice().sort((a,b)=>a.due.localeCompare(b.due));
-    const claimed=new Array(cad.length).fill(false);
-    const items=[];
-    for(const b of normal){
-      let bi=-1,bd=1e15; for(let i=0;i<cad.length;i++){ if(claimed[i])continue; const d=dd(b.week,cad[i].due); if(d<bd){bd=d;bi=i;} }
-      if(bi>=0){ claimed[bi]=true; const cy=cad[bi];
-        items.push({type:'place', week:b.week, coach:coachName(b.coach_id), coachId:b.coach_id, label:b.label,
-          visitId:cy.id, cycle:cy.cycle, due:cy.due, contractId:cy.contract_id, completed:!!cy.completed, alreadyPlaced:!!cy.cal_week, past:b.week<today}); }
-      else items.push({type:'extra', week:b.week, coach:coachName(b.coach_id), coachId:b.coach_id, label:b.label, past:b.week<today});
-    }
-    for(const b of carry) items.push({type:'carryover', week:b.week, coach:coachName(b.coach_id), coachId:b.coach_id, label:b.label, past:b.week<today});
-    for(let i=0;i<cad.length;i++) if(!claimed[i]) items.push({type:'unscheduled', cycle:cad[i].cycle, due:cad[i].due, visitId:cad[i].id});
-    const counts={ place:items.filter(x=>x.type==='place').length, extra:items.filter(x=>x.type==='extra').length,
-      carryover:items.filter(x=>x.type==='carryover').length, unscheduled:items.filter(x=>x.type==='unscheduled').length };
-    plan.push({ clientId:+cid, client, counts, cadenceCount:cad.length, items });
-  }
-  plan.sort((a,b)=>a.client.localeCompare(b.client));
-  const totals={ sheetVisits:blocks.length, matchedClients:plan.length, unmatched:unmatched.length, place:0, extra:0, carryover:0, unscheduled:0 };
-  for(const p of plan){ totals.place+=p.counts.place; totals.extra+=p.counts.extra; totals.carryover+=p.counts.carryover; totals.unscheduled+=p.counts.unscheduled; }
-  return { year:y, generatedAt:new Date().toISOString(), totals, plan, unmatched };
-}
-route('GET', /^\/api\/admin\/sheet-recon-2026$/, ['admin'], (req, res) => { send(res, 200, reconcileSheet2026()); });
-/* Apply the reconciliation. Re-derives the plan server-side (never trusts the client),
- * then, per Mike's 2026-08-24 rules:
- *  - PLACE  : set cal_week + cal_coach on the matched cadence cycle (place only — never
- *             auto-complete; past-week placements surface on the admin "confirm completed"
- *             to-do), and delete the now-superseded "from sheet" block.
- *  - EXTRA / CARRYOVER : create an additional tracked visit on the client's EXISTING
- *             contract (a carryover is a prior cycle, not a new contract), placed on the
- *             sheet week/coach; delete the block.
- *  - UNSCHEDULED cadence cycles : left untouched (stay to-schedule).
- *  - UNMATCHED labels : left as blocks for manual mapping.
- * All in one transaction. */
-route('POST', /^\/api\/admin\/sheet-recon-2026\/apply$/, ['admin'], (req, res, m, body, user) => {
-  const todayS = new Date().toISOString().slice(0,10);
-  const recon = reconcileSheet2026();
-  const coachTeam = {}; for(const c of db.prepare('SELECT id,team FROM coaches').all()) coachTeam[c.id]=c.team;
-  const clientTeam = {}; for(const r of db.prepare("SELECT client_id, team FROM visits WHERE team IS NOT NULL AND team!='' GROUP BY client_id").all()) clientTeam[r.client_id]=r.team;
-  const contractsByClient = {};
-  for(const c of db.prepare("SELECT id,client_id,program,status FROM contracts WHERE archived_at IS NULL").all()){ (contractsByClient[c.client_id]=contractsByClient[c.client_id]||[]).push(c); }
-  const upd = db.prepare('UPDATE visits SET cal_week=?, cal_coach=? WHERE id=?');
-  const delBlock = db.prepare('DELETE FROM blocks WHERE coach_id=? AND week=?');
-  const insVisit = db.prepare(`INSERT INTO visits(client,program,cycle,due,team,source,sold,client_id,contract_id,cal_week,cal_coach)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
-  let placed=0, created=0, blocksDeleted=0, skipped=0;
-  db.exec('BEGIN');
-  try{
-    for(const p of recon.plan){
-      const placeContract = (p.items.find(i=>i.type==='place'&&i.contractId)||{}).contractId;
-      const cons = contractsByClient[p.clientId]||[];
-      const primary = placeContract || ((cons.filter(c=>c.status==='active').sort((a,b)=>a.id-b.id)[0]||cons[0]||{}).id);
-      const primCon = cons.find(c=>c.id===primary) || {};
-      for(const it of p.items){
-        if(it.type==='place'){
-          upd.run(it.week, it.coachId, it.visitId); placed++;
-          if(delBlock.run(it.coachId, it.week).changes) blocksDeleted++;
-        } else if(it.type==='extra' || it.type==='carryover'){
-          if(!primary){ skipped++; continue; }
-          const cyc = it.type==='carryover' ? 'Carryover' : 'Extra visit';
-          const team = clientTeam[p.clientId] || coachTeam[it.coachId] || null;
-          insVisit.run(p.client, primCon.program||'', cyc, it.week, team, 'sheet-2026', todayS, p.clientId, primary, it.week, it.coachId);
-          created++;
-          if(delBlock.run(it.coachId, it.week).changes) blocksDeleted++;
-        }
-      }
-    }
-    db.exec('COMMIT');
-  }catch(e){ db.exec('ROLLBACK'); return err(res, 500, 'Apply failed: ' + e.message); }
-  log(user.email, 'admin.sheet_recon_2026_apply', { placed, created, blocksDeleted, skipped });
-  send(res, 200, { ok:true, placed, created, blocksDeleted, skipped });
-});
 
-/* ===== Re-import the 2026 Schedule from an updated CSV + re-reconcile =====
- * The original reconciliation ran off a one-time block import. To keep the app current
- * as the master sheet changes, this ingests an uploaded CSV directly and reconciles from
- * it — applying the rule Mike confirmed 2026-08-24: two coaches on the SAME client the
- * SAME week is ONE visit (the lead/assigned coach holds the real card; the other rides
- * along and never consumes a cadence cycle). Read-only preview here; apply is separate. */
-function parseCsvText(text){
-  const rows=[]; let row=[], field='', i=0, q=false;
-  while(i<text.length){ const c=text[i];
-    if(q){ if(c==='"'){ if(text[i+1]==='"'){field+='"';i+=2;continue;} q=false;i++;continue;} field+=c;i++;continue; }
-    if(c==='"'){q=true;i++;continue;}
-    if(c===','){row.push(field);field='';i++;continue;}
-    if(c==='\r'){i++;continue;}
-    if(c==='\n'){row.push(field);rows.push(row);row=[];field='';i++;continue;}
-    field+=c;i++;
-  }
-  if(field.length||row.length){row.push(field);rows.push(row);}
-  return rows;
-}
-const SCHED_SKIP=/^(home|home\/off|off|vacation|training|start|truck|top ?dog|virtual event|not hired yet|launch available|-|)$/i;
-function isScheduleVisit(raw){
-  const c=String(raw||'').trim(); if(!c || SCHED_SKIP.test(c)) return false;
-  const l=c.toLowerCase();
-  if(l==='m.a.g.'||l==='mag'||l==='m.a.g') return false;          // bare M.A.G. — no store, ambiguous
-  if(l.includes('shadow')) return false;                          // tagged shadow never counts
-  if(/\bbootcamp\b/.test(l)) return false;
-  if(/\b(recon wk|hold)\b/.test(l)) return false;
-  if(/(group meeting|group\/visit|group visit|spec\.? group|fixed meeting|meeting\/visit)/.test(l)) return false;
-  return true;
-}
-function parseSchedule2026(csv){
-  const rows=parseCsvText(csv);
-  const dateRe=/^\s*(\d{1,2})\/(\d{1,2})\/(\d{4})/;
-  const toISO=(mo,d,y)=>snapMonday(`${y}-${String(+mo).padStart(2,'0')}-${String(+d).padStart(2,'0')}`);
-  let colWeeks=null;
-  for(const r of rows){ const ws=r.slice(1).map(c=>{const mm=dateRe.exec((c||'').trim());return mm?toISO(mm[1],mm[2],mm[3]):null;}); if(ws.filter(Boolean).length>=40){ colWeeks=ws; break; } }
-  if(!colWeeks) return { error:'Could not find the weekly date header row in this CSV.' };
-  const visits=[]; const coachNames=new Set();
-  for(const r of rows){
-    const coach=(r[0]||'').trim(); if(!coach) continue;
-    const cells=r.slice(1);
-    if(cells.filter(c=>dateRe.test((c||'').trim())).length>=40) continue;   // skip repeated date-header rows
-    coachNames.add(coach);
-    for(let i=0;i<cells.length && i<colWeeks.length;i++){
-      const wk=colWeeks[i]; if(!wk) continue;
-      const cell=(cells[i]||'').trim();
-      if(!isScheduleVisit(cell)) continue;
-      visits.push({ label:cell, week:wk, coachName:coach, carryover:/carryover/i.test(cell) });
-    }
-  }
-  return { visits, coachNames:[...coachNames] };
-}
-// Module-level client matcher (mirrors the one inside reconcileSheet2026): exact →
-// confirmed alias → most-specific containment → unambiguous token-subset.
-function reconMatch(label, clients){
-  const clean=String(label).replace(/carryover/ig,'').replace(/\bshadow\b/ig,'');
-  let ln=reconNorm(clean); if(RECON_ALIASES[ln]) ln=RECON_ALIASES[ln]; if(!ln) return null;
-  let ex=clients.find(c=>c.n===ln); if(ex) return ex;
-  let cand=clients.filter(c=>ln.includes(c.n)).sort((a,b)=>b.n.length-a.n.length); if(cand.length) return cand[0];
-  cand=clients.filter(c=>c.n.includes(ln)).sort((a,b)=>b.n.length-a.n.length); if(cand.length) return cand[0];
-  const lt=reconToks(clean); if(!lt.length) return null;
-  const subs=clients.filter(c=>c.t.length && (c.t.every(t=>lt.includes(t))||lt.every(t=>c.t.includes(t))));
-  if(subs.length){ const score=c=>c.t.filter(t=>lt.includes(t)).length; subs.sort((a,b)=>score(b)-score(a)||b.n.length-a.n.length);
-    const top=score(subs[0]); if(subs.filter(c=>score(c)===top).length===1) return subs[0]; }
-  return null;
-}
-function resyncPreview2026(){
-  const row=db.prepare('SELECT csv, uploaded_at, filename FROM sheet2026_import WHERE id=1').get();
-  if(!row) return { imported:false };
-  const parsed=parseSchedule2026(row.csv);
-  if(parsed.error) return { imported:true, error:parsed.error, uploadedAt:row.uploaded_at, filename:row.filename };
-  const y='2026', lo=y+'-01-01', hi=y+'-12-31';
-  const clients=db.prepare("SELECT id,name FROM clients WHERE deleted_at IS NULL").all().filter(c=>!RECON_EXCLUDE_CLIENT_IDS.has(c.id)).map(c=>({id:c.id,name:c.name,n:reconNorm(c.name),t:reconToks(c.name)})).filter(c=>c.n);
-  const coaches=db.prepare("SELECT id,name FROM coaches").all();
-  const coachByNorm={}; for(const c of coaches) coachByNorm[reconNorm(c.name)]=c;
-  const assigned={}; for(const c of db.prepare("SELECT id,assigned_coach_id FROM clients").all()) assigned[c.id]=c.assigned_coach_id;
-  // Surfaced so the preview shows, before Apply is ever clicked, which extra/carryover
-  // items a departed/notice-given client would have get silently skipped (Apply never
-  // creates new visits for them — see the apply route's comment for why).
-  const clientActiveNow={}; for(const c of db.prepare("SELECT id,status,notice_given_date FROM clients").all()) clientActiveNow[c.id]=c.status==='active' && !c.notice_given_date;
-  // group by (client|week), collapsing same-client same-week multi-coach to one
-  const groups={}; const unmatched={};
-  for(const v of parsed.visits){
-    if(v.week<lo||v.week>hi) continue;
-    const cl=reconMatch(v.label, clients);
-    if(!cl) unmatched[v.label]=(unmatched[v.label]||0)+1;
-    const key=(cl?('c'+cl.id):('n'+reconNorm(v.label)))+'|'+v.week;
-    const g=groups[key]||(groups[key]={client:cl, label:v.label, week:v.week, coaches:[], carryover:false});
-    g.coaches.push(v.coachName); if(v.carryover) g.carryover=true;
-  }
-  const doubles=[]; let coCollapsed=0; const perClient={};
-  for(const k in groups){ const g=groups[k];
-    if(g.coaches.length>1){ doubles.push({client:g.client?g.client.name:g.label, week:g.week, coaches:[...new Set(g.coaches)]}); coCollapsed+=g.coaches.length-1; }
-    if(!g.client) continue;
-    const matched=g.coaches.map(n=>coachByNorm[reconNorm(n)]).filter(Boolean);
-    const credit=matched.find(c=>c.id===assigned[g.client.id]) || matched[0] || null;
-    (perClient[g.client.id]=perClient[g.client.id]||{client:g.client.name, visits:[]}).visits.push({week:g.week, coachId:credit?credit.id:null, coach:credit?credit.name:(g.coaches[0]||'—'), carryover:g.carryover, coCount:g.coaches.length-1});
-  }
-  // Claimable slots = genuine cadence-generated visits, PLUS any extra/carryover visit
-  // this same engine already created and got marked COMPLETE — a permanent historical
-  // record that a re-uploaded sheet's matching entry should recognize as already
-  // satisfied, not duplicate. A NOT-completed 'sheet-2026' visit stays excluded: it's a
-  // synthetic placement, not a real slot, and letting it self-claim would mean the apply
-  // step deletes-then-updates it and silently loses it (found in testing). Found live
-  // 2026-08-25 on Suski Chevrolet Buick: a completed Carryover from an earlier apply run
-  // sat right next to a second, incomplete Carryover for the identical date — because
-  // carryover items never checked for an existing match before inserting a new one.
-  const cyc=db.prepare("SELECT id,client_id,contract_id,program,cycle,due,completed,cal_week FROM visits WHERE due>=? AND due<=? AND (source IS NULL OR source!='sheet-2026' OR completed=1)").all(lo,hi);
-  const cycByClient={}; for(const v of cyc){ (cycByClient[v.client_id]=cycByClient[v.client_id]||[]).push(v); }
-  const dd=(a,b)=>Math.abs((Date.parse(a)-Date.parse(b))/864e5);
-  const plan=[];
-  for(const cid in perClient){ const pc=perClient[cid];
-    const carry=pc.visits.filter(v=>v.carryover).sort((a,b)=>a.week.localeCompare(b.week));
-    const normal=pc.visits.filter(v=>!v.carryover).sort((a,b)=>a.week.localeCompare(b.week));
-    const cad=(cycByClient[cid]||[]).slice().sort((a,b)=>a.due.localeCompare(b.due));
-    const claimed=new Array(cad.length).fill(false); const items=[];
-    const tryMatch=(v)=>{ let bi=-1,bd=1e15; for(let i=0;i<cad.length;i++){if(claimed[i])continue;const d=dd(v.week,cad[i].due);if(d<bd){bd=d;bi=i;}} return bi; };
-    for(const v of normal){ const bi=tryMatch(v);
-      if(bi>=0){claimed[bi]=true;const cy=cad[bi];items.push({type:'place',week:v.week,coach:v.coach,coachId:v.coachId,coCount:v.coCount,cycle:cy.cycle,due:cy.due,visitId:cy.id,contractId:cy.contract_id,completed:!!cy.completed});}
-      else items.push({type:'extra',week:v.week,coach:v.coach,coachId:v.coachId,coCount:v.coCount}); }
-    for(const v of carry){ const bi=tryMatch(v);
-      if(bi>=0){claimed[bi]=true;const cy=cad[bi];items.push({type:'place',week:v.week,coach:v.coach,coachId:v.coachId,coCount:v.coCount,cycle:cy.cycle,due:cy.due,visitId:cy.id,contractId:cy.contract_id,completed:!!cy.completed,wasCarryover:true});}
-      else items.push({type:'carryover',week:v.week,coach:v.coach,coachId:v.coachId}); }
-    for(let i=0;i<cad.length;i++) if(!claimed[i]) items.push({type:'unscheduled',cycle:cad[i].cycle,due:cad[i].due,visitId:cad[i].id});
-    const clientIsActive = clientActiveNow[cid] !== false; // default true if somehow missing
-    if(!clientIsActive) for(const it of items) if(it.type==='extra'||it.type==='carryover') it.willSkipInactive=true;
-    plan.push({ clientId:+cid, client:pc.client, clientActive:clientIsActive, counts:{ place:items.filter(x=>x.type==='place').length, extra:items.filter(x=>x.type==='extra').length, carryover:items.filter(x=>x.type==='carryover').length, unscheduled:items.filter(x=>x.type==='unscheduled').length }, items });
-  }
-  plan.sort((a,b)=>a.client.localeCompare(b.client));
-  const totals={place:0,extra:0,carryover:0,unscheduled:0};
-  for(const p of plan){ for(const k in totals) totals[k]+=p.counts[k]; }
-  const skippedInactiveNew = plan.reduce((n,p)=>n+p.items.filter(i=>i.willSkipInactive).length,0);
-  const unmatchedCoaches=parsed.coachNames.filter(n=>!coachByNorm[reconNorm(n)]);
-  return { imported:true, uploadedAt:row.uploaded_at, filename:row.filename,
-    summary:{ ...totals, skippedInactiveNew, visitsAfterDedupe:totals.place+totals.extra+totals.carryover, matchedClients:plan.length,
-      sameWeekDoubles:doubles.length, coVisitsCollapsed:coCollapsed, unmatchedLabelCount:Object.keys(unmatched).length, unmatchedCoaches },
-    doubles: doubles.sort((a,b)=>a.client.localeCompare(b.client)), unmatchedLabels:Object.keys(unmatched).sort(), plan };
-}
-route('POST', /^\/api\/admin\/sheet-2026\/import$/, ['admin'], (req, res, m, body, user) => {
-  const csv=String((body&&body.csv)||''); if(csv.length<50) return err(res, 400, 'That CSV looks empty.');
-  const parsed=parseSchedule2026(csv);
-  if(parsed.error) return err(res, 400, parsed.error);
-  db.prepare(`INSERT INTO sheet2026_import(id,uploaded_at,filename,uploaded_by,csv) VALUES(1,?,?,?,?)
-    ON CONFLICT(id) DO UPDATE SET uploaded_at=excluded.uploaded_at, filename=excluded.filename, uploaded_by=excluded.uploaded_by, csv=excluded.csv`)
-    .run(new Date().toISOString(), String((body&&body.filename)||'2026 schedule.csv'), user.email, csv);
-  log(user.email, 'sheet2026.import', { filename: body&&body.filename, visitCells: parsed.visits.length, coaches: parsed.coachNames.length });
-  send(res, 200, { ok:true, visitCells: parsed.visits.length, coaches: parsed.coachNames.length });
-});
-route('GET', /^\/api\/admin\/sheet-2026\/resync-preview$/, ['admin'], (req, res) => { send(res, 200, resyncPreview2026()); });
-/* Apply the resync. Re-derives the plan server-side from the stored CSV (never trusts
- * the client), then, per Mike's 2026-08-24 constraint — "we can't just replace what's
- * on the calendar with written cards, they still need to be attached to visits that
- * are in the LID inventory alongside contracts that are attached to clients" — every
- * result is a properly linked `visits` row (client_id + contract_id), never a bare
- * calendar block. This supersedes the older per-block sheet-recon-2026 apply, which
- * (before the same-week multi-coach dedupe rule existed) could plant a placement or an
- * extra/carryover visit that's now known to be wrong (e.g. Johnson City Acura's
- * double-booked 7/6 cycle). To fully re-reconcile rather than layer on top of that
- * earlier, sometimes-wrong state, for every client the CSV covers this:
- *  1. Deletes that client's not-completed visits with source='sheet-2026' (extras/
- *     carryovers this same engine created previously) — they'll be recreated only if
- *     the corrected plan still calls for them.
- *  2. Clears cal_week/cal_coach on that client's not-completed, non-'sheet-2026'
- *     cadence-cycle visits due in 2026 — undoing stale/duplicate placements — before
- *     re-placing them fresh per the corrected plan.
- *  3. PLACE: sets cal_week/cal_coach on the matched cadence-cycle visit (place only —
- *     never auto-completes; a past-week placement surfaces on the "Confirm completed"
- *     to-do same as always).
- *  4. EXTRA / CARRYOVER: inserts a new visit row on the client's EXISTING contract
- *     (never a new contract), placed on the sheet week/coach, source='sheet-2026'.
- *  5. UNSCHEDULED cadence cycles and UNMATCHED labels are left untouched.
- * Completed visits are never modified or deleted. Re-running this with the same CSV
- * converges to the same state (idempotent) — safe to re-apply any time the sheet is
- * re-uploaded. All in one transaction. */
-route('POST', /^\/api\/admin\/sheet-2026\/apply$/, ['admin'], (req, res, m, body, user) => {
-  const recon = resyncPreview2026();
-  if(!recon.imported) return err(res, 400, 'No 2026 schedule CSV has been imported yet.');
-  if(recon.error) return err(res, 400, recon.error);
-  const coachTeam = {}; for(const c of db.prepare('SELECT id,team FROM coaches').all()) coachTeam[c.id]=c.team;
-  const clientTeam = {}; for(const r of db.prepare("SELECT client_id, team FROM visits WHERE team IS NOT NULL AND team!='' GROUP BY client_id").all()) clientTeam[r.client_id]=r.team;
-  // Never create a NEW visit (extra/carryover) for a client who has departed or given
-  // notice — confirmed 2026-08-24 in a pre-apply audit: the live sheet still carries
-  // extra/carryover cells for several since-cancelled/inactive M.A.G. stores, two with
-  // FUTURE 2026 weeks, which would have resurrected them with upcoming scheduled work —
-  // the same class of bug as the rolling-schedule notice-given fix earlier this session.
-  // PLACE items are unaffected: they only correct cal_week/cal_coach on a visit row that
-  // already exists, which is safe (accurate history) even for a departed client.
-  const clientActive = {}; for(const c of db.prepare("SELECT id,status,notice_given_date FROM clients").all()) clientActive[c.id] = c.status==='active' && !c.notice_given_date;
-  const contractsByClient = {};
-  for(const c of db.prepare("SELECT id,client_id,program,status FROM contracts WHERE archived_at IS NULL").all()){ (contractsByClient[c.client_id]=contractsByClient[c.client_id]||[]).push(c); }
-  const clearStaleExtra = db.prepare("DELETE FROM visits WHERE client_id=? AND source='sheet-2026' AND completed=0");
-  const clearStalePlacement = db.prepare("SELECT id FROM visits WHERE client_id=? AND (source IS NULL OR source!='sheet-2026') AND completed=0 AND due>='2026-01-01' AND due<='2026-12-31' AND cal_week IS NOT NULL");
-  const unplace = db.prepare('UPDATE visits SET cal_week=NULL, cal_coach=NULL WHERE id=?');
-  const upd = db.prepare('UPDATE visits SET cal_week=?, cal_coach=? WHERE id=?');
-  const insVisit = db.prepare(`INSERT INTO visits(client,program,cycle,due,team,source,sold,client_id,contract_id,cal_week,cal_coach)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?)`);
-  const todayS = new Date().toISOString().slice(0,10);
-  let removedStale=0, cleared=0, placed=0, created=0, skipped=0;
-  db.exec('BEGIN');
-  try{
-    for(const p of recon.plan){
-      removedStale += clearStaleExtra.run(p.clientId).changes;
-      for(const row of clearStalePlacement.all(p.clientId)){ unplace.run(row.id); cleared++; }
-      // An extra/carryover visit is happening NOW — it belongs on the client's currently
-      // ACTIVE contract, never a completed/closed one, even if an older completed
-      // contract happens to be what a 'place' item's cadence cycle is on (found in
-      // testing: Johnson City Acura has both a completed 2025 contract and an active
-      // 2026 one — a naive "first place item's contract" pick landed a real 2026 extra
-      // visit on the completed contract). Fall back to a place item's contract, then
-      // any contract, only when the client has no active one.
-      const placeContract = (p.items.find(i=>i.type==='place'&&i.contractId)||{}).contractId;
-      const cons = contractsByClient[p.clientId]||[];
-      const activeCon = cons.filter(c=>c.status==='active').sort((a,b)=>a.id-b.id)[0];
-      const primary = (activeCon||{}).id || placeContract || (cons[0]||{}).id;
-      const primCon = cons.find(c=>c.id===primary) || {};
-      for(const it of p.items){
-        if(it.type==='place'){
-          upd.run(it.week, it.coachId, it.visitId); placed++;
-        } else if(it.type==='extra' || it.type==='carryover'){
-          if(!primary || !clientActive[p.clientId]){ skipped++; continue; }
-          const cyc = it.type==='carryover' ? 'Carryover' : 'Extra visit';
-          const team = clientTeam[p.clientId] || coachTeam[it.coachId] || null;
-          insVisit.run(p.client, primCon.program||'', cyc, it.week, team, 'sheet-2026', todayS, p.clientId, primary, it.week, it.coachId);
-          created++;
-        }
-      }
-    }
-    db.exec('COMMIT');
-  }catch(e){ db.exec('ROLLBACK'); return err(res, 500, 'Apply failed: ' + e.message); }
-  log(user.email, 'admin.sheet_2026_apply', { placed, created, cleared, removedStale, skipped });
-  send(res, 200, { ok:true, placed, created, cleared, removedStale, skipped });
-});
 
 /* Archive-to-system handoff gap, found 2026-08-23 alongside Cowboy Chevrolet GMC
  * and Bowman Chevrolet of Clinton: some completed visits imported from the sheet
@@ -3053,12 +2630,6 @@ route('GET', /^\/api\/orphaned-visits$/, ['admin','lead','sales','coach'], (req,
   for(const r of rows) byConfidence[r.confidence]++;
   send(res, 200, { count: rows.length, byConfidence });
 });
-route('GET', /^\/api\/admin\/orphaned-visits-audit$/, ['admin'], (req, res) => {
-  const rows = findOrphanedVisits();
-  const byConfidence = { high: 0, ambiguous: 0, none: 0 };
-  for(const r of rows) byConfidence[r.confidence]++;
-  send(res, 200, { count: rows.length, byConfidence, rows });
-});
 
 /* Apply step for the orphaned-visit audit above. Links ONLY 'high'-confidence
  * orphans (the client has exactly one contract whose program matches the visit's)
@@ -3071,36 +2642,6 @@ route('GET', /^\/api\/admin\/orphaned-visits-audit$/, ['admin'], (req, res) => {
  * Optional body: {visitIds:[...]} restricts the action to those visit ids (each still
  * linked only if it classifies 'high'); {dryRun:true} returns exactly what WOULD be
  * linked without writing anything. */
-route('POST', /^\/api\/admin\/orphaned-visits\/apply$/, ['admin'], (req, res, m, body, user) => {
-  const rows = findOrphanedVisits();
-  const only = Array.isArray(body && body.visitIds) ? new Set(body.visitIds.map(Number)) : null;
-  const toLink = [], skipped = [];
-  for(const r of rows){
-    if(only && !only.has(r.visitId)) continue;
-    if(r.confidence === 'high' && r.candidateContractId){
-      toLink.push(r);
-    } else {
-      skipped.push({ visitId: r.visitId, confidence: r.confidence, reason: r.reason });
-    }
-  }
-  const preview = toLink.map(r => ({ visitId: r.visitId, client: r.client, program: r.program, cycle: r.cycle, due: r.due, contractId: r.candidateContractId }));
-  if(body && body.dryRun){
-    return send(res, 200, { ok: true, dryRun: true, wouldLinkCount: preview.length, skippedCount: skipped.length, wouldLink: preview, skipped });
-  }
-  const link = db.prepare('UPDATE visits SET contract_id=? WHERE id=? AND contract_id IS NULL');
-  const linked = [];
-  db.exec('BEGIN');
-  try{
-    for(const r of toLink){
-      const changes = link.run(r.candidateContractId, r.visitId).changes;
-      if(changes === 1) linked.push({ visitId: r.visitId, client: r.client, program: r.program, cycle: r.cycle, contractId: r.candidateContractId });
-      else skipped.push({ visitId: r.visitId, confidence: 'high', reason: 'already linked at write time (no change)' });
-    }
-    db.exec('COMMIT');
-  }catch(e){ db.exec('ROLLBACK'); return err(res, 500, 'Link failed: ' + e.message); }
-  log(user.email, 'admin.orphaned_visits_link', { linkedCount: linked.length, linked });
-  send(res, 200, { ok: true, linkedCount: linked.length, skippedCount: skipped.length, linked, skipped });
-});
 
 /* Split-contract finder, found 2026-08-23 while checking Keap sync on clients that
  * DO match the archive: a client's real, current visit cycle is sitting on one
@@ -3120,43 +2661,6 @@ route('POST', /^\/api\/admin\/orphaned-visits\/apply$/, ['admin'], (req, res, m,
  * a keap_subscription_id) and lists what would need to move onto it from each
  * other active contract on the client: its keap_subscription_id, price, and any
  * visits. Nothing is merged until a human approves — no apply step exists yet. */
-function findContractSplits(){
-  const contracts = db.prepare(`
-    SELECT c.*, cl.name AS client_name FROM contracts c
-    JOIN clients cl ON cl.id = c.client_id
-    WHERE c.status = 'active'
-    ORDER BY c.client_id
-  `).all();
-  const byClient = {};
-  for(const c of contracts) (byClient[c.client_id] ??= []).push(c);
-  const visitCount = db.prepare('SELECT COUNT(*) n FROM visits WHERE contract_id=?');
-  const results = [];
-  for(const [clientId, cs] of Object.entries(byClient)){
-    if(cs.length < 2) continue;
-    const withVisits = cs.map(c => ({ ...c, visits: visitCount.get(c.id).n }));
-    const primary = withVisits.slice().sort((a, b) =>
-      (b.visits - a.visits) || ((b.keap_subscription_id ? 1 : 0) - (a.keap_subscription_id ? 1 : 0)) || (a.id - b.id)
-    )[0];
-    const others = withVisits.filter(c => c.id !== primary.id);
-    results.push({
-      clientId: +clientId, client: cs[0].client_name,
-      primary: { contractId: primary.id, program: primary.program, price: primary.price, keapSubscriptionId: primary.keap_subscription_id || null, visits: primary.visits },
-      moveFrom: others.map(o => ({
-        contractId: o.id, program: o.program, price: o.price, keapSubscriptionId: o.keap_subscription_id || null, visits: o.visits,
-        wouldMove: [
-          o.keap_subscription_id && !primary.keap_subscription_id ? `keap subscription ${o.keap_subscription_id}` : null,
-          o.price != null && primary.price == null ? `price $${o.price}` : null,
-          o.visits > 0 ? `${o.visits} visit(s)` : null,
-        ].filter(Boolean),
-      })),
-    });
-  }
-  return results;
-}
-route('GET', /^\/api\/admin\/contract-splits-audit$/, ['admin'], (req, res) => {
-  const rows = findContractSplits();
-  send(res, 200, { count: rows.length, rows });
-});
 
 /* Actually merges a split: folds one or more "secondary" active contracts into
  * one "primary" active contract on the same client. Confirmed against real cases
@@ -3188,109 +2692,6 @@ route('GET', /^\/api\/admin\/contract-splits-audit$/, ['admin'], (req, res) => {
  *    has no "merged" value to use instead) with merged_into_contract_id/merged_at
  *    stamped, so it's never mistaken for a still-open contract again but the row
  *    survives for audit trail. */
-function planContractMerge(clientId, primaryId, secondaryIds){
-  const primary = db.prepare('SELECT * FROM contracts WHERE id=? AND client_id=?').get(primaryId, clientId);
-  if(!primary) throw new Error(`Contract #${primaryId} not found on client #${clientId}`);
-  if(primary.merged_into_contract_id) throw new Error(`Contract #${primary.id} was already merged into #${primary.merged_into_contract_id} — pick that one as primary instead.`);
-  const secondaries = secondaryIds.map(id => {
-    const c = db.prepare('SELECT * FROM contracts WHERE id=? AND client_id=?').get(id, clientId);
-    if(!c) throw new Error(`Contract #${id} not found on client #${clientId}`);
-    if(c.merged_into_contract_id) throw new Error(`Contract #${id} was already merged into #${c.merged_into_contract_id} — nothing left to move.`);
-    return c;
-  });
-  const n = +primary.visits || 0;
-  const iv = INTERVAL[primary.program] ?? 3;
-  const allIds = [primary.id, ...secondaries.map(s => s.id)];
-  const visits = db.prepare(`SELECT * FROM visits WHERE contract_id IN (${allIds.map(()=>'?').join(',')})`).all(...allIds);
-  const completed = visits.filter(v => v.completed).sort((a,b) => (a.due||'').localeCompare(b.due||''));
-  const notCompleted = visits.filter(v => !v.completed).sort((a,b) => (a.due||'').localeCompare(b.due||''));
-
-  // dedupe not-completed visits that land within 45 days of each other
-  const kept = [];
-  const dropped = [];
-  for(const v of notCompleted){
-    const near = kept.find(k => k.due && v.due && Math.abs((new Date(k.due) - new Date(v.due)) / 864e5) <= 45);
-    if(near){
-      // prefer whichever is already on the calendar; tie-break lower id
-      const loser = (near.cal_week ? v : (v.cal_week ? near : (near.id <= v.id ? v : near)));
-      const winner = loser === v ? near : v;
-      if(loser === near){ kept.splice(kept.indexOf(near), 1); kept.push(winner); }
-      dropped.push(loser);
-    } else {
-      kept.push(v);
-    }
-  }
-  kept.sort((a,b) => (a.due||'').localeCompare(b.due||''));
-
-  // relabel kept not-completed visits, continuing the wrap from the last completed cycle.
-  // Exception: if the last completed visit's own label implies a DIFFERENT cycle-size
-  // than the primary contract's current one, that's a real program/cadence change (e.g.
-  // Quarterly -> Bi-Annual), and per business rule "the day they change their subscription
-  // frequency is the day we calculate their new cycle" — so restart at 1 of new_n rather
-  // than continuing the old modulus.
-  let nextK = 1;
-  let cadenceChanged = false;
-  if(completed.length){
-    const last = completed[completed.length - 1];
-    const parsed = /^(\d+)\s*of\s*(\d+)/i.exec(last.cycle || '');
-    const k = parsed ? +parsed[1] : n;
-    const lastN = parsed ? +parsed[2] : n;
-    cadenceChanged = n && lastN && lastN !== n;
-    nextK = cadenceChanged ? 1 : (n ? (k % n) + 1 : k + 1);
-  }
-  const relabeled = kept.map(v => {
-    const newCycle = n ? `${nextK} of ${n}` : v.cycle;
-    nextK = n ? (nextK % n) + 1 : nextK + 1;
-    return { ...v, newCycle };
-  });
-
-  const keapMove = !primary.keap_subscription_id && secondaries.find(s => s.keap_subscription_id) || null;
-  const priceMove = (primary.price == null) && secondaries.find(s => s.price != null) || null;
-  const firstPayMove = !primary.first_pay_date && secondaries.find(s => s.first_pay_date) || null;
-
-  return {
-    clientId, primaryId: primary.id, secondaryIds: secondaries.map(s => s.id),
-    cadenceChanged,
-    keapMove: keapMove ? { fromContractId: keapMove.id, keapSubscriptionId: keapMove.keap_subscription_id } : null,
-    priceMove: priceMove ? { fromContractId: priceMove.id, price: priceMove.price } : null,
-    firstPayMove: firstPayMove ? { fromContractId: firstPayMove.id, firstPayDate: firstPayMove.first_pay_date } : null,
-    completed: completed.map(v => ({ id: v.id, cycle: v.cycle, due: v.due, fromContractId: v.contract_id })),
-    relabeled: relabeled.map(v => ({ id: v.id, oldCycle: v.cycle, newCycle: v.newCycle, due: v.due, fromContractId: v.contract_id, onCalendar: !!v.cal_week })),
-    dropped: dropped.map(v => ({ id: v.id, cycle: v.cycle, due: v.due, fromContractId: v.contract_id })),
-  };
-}
-function applyContractMerge(plan, actorEmail){
-  const moveVisit = db.prepare('UPDATE visits SET contract_id=? WHERE id=?');
-  const relabelVisit = db.prepare('UPDATE visits SET contract_id=?, cycle=? WHERE id=?');
-  const deleteVisit = db.prepare('DELETE FROM visits WHERE id=?');
-  for(const v of plan.completed) moveVisit.run(plan.primaryId, v.id);
-  for(const v of plan.relabeled) relabelVisit.run(plan.primaryId, v.newCycle, v.id);
-  for(const v of plan.dropped) deleteVisit.run(v.id);
-  const sets = [], vals = [];
-  if(plan.keapMove){ sets.push('keap_subscription_id=?'); vals.push(plan.keapMove.keapSubscriptionId); }
-  if(plan.priceMove){ sets.push('price=?'); vals.push(plan.priceMove.price); }
-  if(plan.firstPayMove){ sets.push('first_pay_date=?'); vals.push(plan.firstPayMove.firstPayDate); }
-  if(sets.length) db.prepare(`UPDATE contracts SET ${sets.join(', ')} WHERE id=?`).run(...vals, plan.primaryId);
-  const now = new Date().toISOString();
-  for(const secId of plan.secondaryIds){
-    db.prepare(`UPDATE contracts SET status='completed', merged_into_contract_id=?, merged_at=?, keap_subscription_id=NULL WHERE id=?`)
-      .run(plan.primaryId, now, secId);
-  }
-  log(actorEmail, 'admin.contract_merge', plan);
-}
-route('POST', /^\/api\/admin\/contract-splits\/preview$/, ['admin'], (req, res, m, body) => {
-  try{
-    const plan = planContractMerge(body.clientId, body.primaryId, body.secondaryIds || []);
-    send(res, 200, plan);
-  }catch(e){ err(res, 400, e.message); }
-});
-route('POST', /^\/api\/admin\/contract-splits\/apply$/, ['admin'], (req, res, m, body, user) => {
-  try{
-    const plan = planContractMerge(body.clientId, body.primaryId, body.secondaryIds || []);
-    applyContractMerge(plan, user.email);
-    send(res, 200, { ok: true, plan });
-  }catch(e){ err(res, 400, e.message); }
-});
 
 /* ----- Keap webhook diagnostics (admin only) -----
    Two separate questions when "I added a store in Keap and it never showed up":
@@ -3602,12 +3003,6 @@ function removeRollingDuplicates(){
   for(const d of dups) del.run(d.id);
   return dups;
 }
-route('POST', /^\/api\/admin\/rolling-schedule\/repair$/, ['admin'], (req, res, m, body, user) => {
-  const linked = adoptOrphanVisits();
-  const removed = removeRollingDuplicates();
-  log(user.email, 'admin.rolling_schedule_repair', { linked, removed: removed.length });
-  send(res, 200, { ok: true, linked, removed: removed.length, removedRows: removed });
-});
 
 function sweepRollingSchedule(opts = {}){
   const repaired = opts.dryRun ? null : { linked: adoptOrphanVisits() };
@@ -3641,17 +3036,9 @@ function sweepRollingSchedule(opts = {}){
 // Preview: computes the full list without writing anything — review this before
 // ever applying it, and before relying on it to judge whether a coach's manual
 // audit still needs to happen.
-route('GET', /^\/api\/admin\/rolling-schedule\/preview$/, ['admin'], (req, res) => {
-  send(res, 200, sweepRollingSchedule({ dryRun: true }));
-});
 // Apply: the only route that actually writes. Deliberately separate from preview
 // and from the nightly job (which stays dry-run-only — see runNightlyMaintenance)
 // so nothing gets created without an explicit, reviewed action.
-route('POST', /^\/api\/admin\/rolling-schedule\/run-now$/, ['admin'], (req, res, m, body, user) => {
-  const r = sweepRollingSchedule({ dryRun: false });
-  log(user.email, 'admin.rolling_schedule_run', { contractsChecked: r.contractsChecked, totalCreated: r.totalCreated, capped: r.capped });
-  send(res, 200, r);
-});
 
 async function runNightlyMaintenance(actorEmail){
   const summary = { startedAt: new Date().toISOString() };
@@ -3759,7 +3146,7 @@ async function runNightlyMaintenance(actorEmail){
       // visits panel and its one-click cleanup use, so the digest can't drift from the UI.
       const dupPhantoms = findDuplicateVisits().length;
       const integrity = [];
-      if(dupPhantoms) integrity.push(`${dupPhantoms} phantom duplicate visit(s) — an open visit duplicating an already-completed cycle (review + one-click fix at Admin → Data → Duplicate visits)`);
+      if(dupPhantoms) integrity.push(`${dupPhantoms} phantom duplicate visit(s) — an open visit duplicating an already-completed cycle (delete the extra open visit from the client's profile)`);
       if(noTeam) integrity.push(`${noTeam} open visit(s) with no team assigned`);
       if(orphanVisits) integrity.push(`${orphanVisits} open visit(s) not linked to any client record`);
       if(noPriceContracts) integrity.push(`${noPriceContracts} active contract(s) with no price (excluding intentional $0 revenue-owner setups, review these)`);
@@ -5309,10 +4696,6 @@ async function detectCadenceChanges(){
   }
   return out;
 }
-route('GET', /^\/api\/admin\/cadence-change-audit$/, ['admin'], async (req, res) => {
-  try{ send(res, 200, await detectCadenceChanges()); }
-  catch(e){ err(res, 500, String(e && e.message || e)); }
-});
 
 /* ---------- backfill sweep: catch anything the webhook ever missed ----------
    Keap's list endpoints don't reliably support a "since" filter we could trust, so

@@ -716,7 +716,7 @@ function render(){
     m.innerHTML=adminView();
     const tab = st.adminTab || 'people';
     if(tab==='people'){ loadFormerCoaches(); }
-    if(tab==='data'){ loadCancelledContracts(); loadDeletedClients(); loadArchivedClients(); loadStillBilling(); loadLidUnmatched(); loadTduReview(); loadOutOfOrder(); loadRevenueHistory(); loadBackupStatus(); loadKeapEvents(); loadTeamMismatchAudit(); loadDuplicateVisitsAudit(); loadPhantomContractsAudit(); loadContractSplitsAudit(); loadOrphanedVisitsAudit(); loadSheetRecon2026(); loadResyncPreview(); }
+    if(tab==='data'){ loadCancelledContracts(); loadDeletedClients(); loadArchivedClients(); loadStillBilling(); loadLidUnmatched(); loadTduReview(); loadOutOfOrder(); loadRevenueHistory(); loadBackupStatus(); loadKeapEvents(); loadTeamMismatchAudit(); }
     if(tab==='history'){ loadAudit(); loadClientHistoryPeriods(); }
     if(tab==='monthend'){ loadMonthEnd(); }
   }
@@ -4610,45 +4610,10 @@ function adminDataView(){
   <div class="panel"><h2>Recently deleted</h2>
   <p class="small" style="margin-bottom:12px">Clients deleted in the last 30 days — restorable here. After 30 days they're purged for good by the nightly job.</p>
   <div id="deletedOut" class="small">Loading…</div></div>
-  <div class="panel"><h2>Rolling schedule</h2>
-  <p class="small" style="margin-bottom:12px">Keeps every active contract's repeating cycle populated through <b>Dec 31 of next calendar year</b> — never touches completed history or deletes anything, only adds visits past whatever's already there, wrapping the cycle counter back to 1 after the last visit. <b>Runs live every night</b> (since Sep 14, 2026); the nightly summary email lists what was added. Preview shows anything it would add right now; Apply runs it immediately instead of waiting for tonight. Per-client, the "Extend visits" button on a client's Visit History does the same thing for one contract.</p>
-  <div class="controls"><button class="btn primary" onclick="loadRollingSchedulePreview()">Preview</button>
-  <button class="btn danger" id="rollingApplyBtn" onclick="applyRollingSchedule()" disabled>Apply (run a Preview first)</button></div>
-  <div id="rollingScheduleOut" class="small">Click Preview to see what this would add.</div></div>
   <div class="panel"><h2>Visits on the wrong team</h2>
   <p class="small" style="margin-bottom:12px">Open visits whose team label doesn't match the coach responsible for them — the coach on the calendar if it's placed, otherwise the client's assigned coach. These show up in the wrong lead's to-schedule list, and the right lead can get "Not your team" trying to place them. Usual cause: a coach moved teams and their unplaced visits kept the old label, then the rolling generator copied it forward. Read-only until you click Fix; the fix only relabels open visits to their coach's current team — completed history is never touched.</p>
   <div class="controls"><button class="btn" onclick="loadTeamMismatchAudit()">Refresh</button></div>
   <div id="teamMismatchOut" class="small">Loading…</div></div>
-  <div class="panel"><h2>Duplicate visits</h2>
-  <p class="small" style="margin-bottom:12px">Finds not-yet-scheduled visits sitting on the same contract as an already-completed visit with the exact same cycle number (e.g. two "2 of 4"s) — that combination is always a stray leftover, most likely from the original spreadsheet import, never a legitimate visit. This is read-only until you click Clean up below, and only ever deletes visits matching this exact pattern — nothing else.</p>
-  <div class="controls"><button class="btn" onclick="loadDuplicateVisitsAudit()">Refresh</button></div>
-  <div id="dupVisitsOut" class="small">Loading…</div></div>
-  <div class="panel"><h2>Phantom contracts</h2>
-  <p class="small" style="margin-bottom:12px">Finds contracts sitting in pairs — same client, same program, same start date — where one is the real, priced, Keap-linked contract and the other is an unpriced, unlinked shell created by a past sheet import that never checked for the existing contract before inserting a new one (the Suski Chevrolet Buick pattern, found 2026-08-25). Clean up first moves any visits sitting on the shell onto the real contract, then archives the shell — it is never deleted, and can be restored from a client's profile at any time. Pairs where BOTH contracts are unpriced/unlinked (no single "real" one to prefer) are listed separately below and are never touched automatically.</p>
-  <div class="controls"><button class="btn" onclick="loadPhantomContractsAudit()">Refresh</button></div>
-  <div id="phantomContractsOut" class="small">Loading…</div></div>
-  <div class="panel"><h2>Contract splits</h2>
-  <p class="small" style="margin-bottom:12px">Finds clients with 2+ active contracts at once — a broader, more careful check than Phantom contracts above: it doesn't require the same program/start-date, and rather than just archiving one side, it actually folds a secondary contract into the primary — moving its visits (renumbering any not-yet-completed cycle so the merged history reads as one coherent sequence, and dropping any that would collide within 45 days of another), and carrying over its Keap link/price/first-pay-date wherever the primary is missing one. Not every split found here should be merged — a client can legitimately have two separate, active subscriptions. Review each one before merging; nothing merges automatically.</p>
-  <div class="controls"><button class="btn" onclick="loadContractSplitsAudit()">Refresh</button></div>
-  <div id="contractSplitsOut" class="small">Loading…</div></div>
-  <div class="panel"><h2>Orphaned visits</h2>
-  <p class="small" style="margin-bottom:12px">Visits with no contract_id at all — usually old sheet-import rows that were never linked to a contract. "High confidence" means the client has exactly one contract with a matching program, so linking it is unambiguous; those are the only ones Link auto-links. "Ambiguous" (2+ matching contracts) and "None" (no matching program) are listed for you to look at directly and are never touched automatically.</p>
-  <div class="controls"><button class="btn" onclick="loadOrphanedVisitsAudit()">Refresh</button></div>
-  <div id="orphanedVisitsOut" class="small">Loading…</div></div>
-  <div class="panel"><h2>Cadence changes (vs. Keap)</h2>
-  <p class="small" style="margin-bottom:12px">For every active Keap-linked contract, checks whether Keap's subscription now implies a different visit cadence than what's stored (e.g. a client that moved from Monthly to Quarterly billing). Detection only — nothing here ever rewrites a schedule automatically, since a wrong auto-apply would silently reshuffle a client's whole calendar. Fix a flagged one from that client's profile using the existing "Regenerate schedule" button, which re-spaces the remaining visits from today.</p>
-  <div class="controls"><button class="btn" onclick="loadCadenceChangeAudit()">Check against Keap</button></div>
-  <div id="cadenceChangeOut" class="small">Click Check to run (calls Keap for every linked contract — takes a few seconds).</div></div>
-  <div class="panel"><h2>2026 Schedule reconciliation</h2>
-  <p class="small" style="margin-bottom:12px">The 2026 Schedule sheet is the source of truth for this year's visits. This maps every "from sheet" 2026 calendar visit onto the matching contract's cadence cycle — <b>place</b> where a real visit lines up with a cycle, <b>extra</b> where the sheet has more than the cadence, <b>carryover</b> for 2025 make-ups, and it flags cadence cycles with no sheet visit. <b>Read-only</b> — nothing is written here. Review it before we turn on the apply.</p>
-  <div class="controls"><button class="btn" onclick="loadSheetRecon2026()">Refresh</button></div>
-  <div id="sheetReconOut" class="small">Loading…</div></div>
-  <div class="panel"><h2>Re-sync 2026 schedule from CSV</h2>
-  <p class="small" style="margin-bottom:12px">Upload the current <b>2026 Schedule</b> CSV to bring the app in line with the master sheet. It applies the rule that <b>two coaches on the same client the same week count as one visit</b> (the lead holds the real card), so double-booked weeks stop consuming two cadence cycles. <b>Read-only preview</b> — nothing is written yet.</p>
-  <div class="controls"><input type="file" id="sheetCsvFile" accept=".csv,text/csv">
-    <button class="btn primary" onclick="importSheet2026()">Import &amp; preview</button>
-    <button class="btn" onclick="loadResyncPreview()">Refresh</button></div>
-  <div id="resyncOut" class="small" style="margin-top:8px">No CSV imported yet.</div></div>
   <div class="panel"><h2>Keap webhook activity</h2>
   <p class="small" style="margin-bottom:12px">Diagnostic tool for "I added something in Keap and it never showed up." <b>Recent events</b> is every raw hit Keap has sent this app, whether it was acted on or not — if a store you added isn't in here at all, Keap never reached this app for it (check the subscription actually exists in Keap, not just a contact). <b>Hook status</b> checks live with Keap whether the <code>subscription.add/edit/delete</code> hooks are registered and Verified against this app's URL right now. <b>Backfill</b> below is the fix for missed webhooks — it checks every subscription in Keap (not just recent ones — Keap's own date filters aren't reliable enough to trust) against what this app already knows, and queues anything untracked, including ones that start in the future.</p>
   <div class="controls"><button class="btn" onclick="loadKeapEvents()">Refresh events</button>
@@ -4699,35 +4664,6 @@ async function loadCancelledContracts(){
       : `<p>None yet.</p>`;
   }catch(e){ $('#cancelledOut').innerHTML = '<p>Could not load.</p>'; }
 }
-let _rollingPreviewCount = 0;
-async function loadRollingSchedulePreview(){
-  $('#rollingScheduleOut').innerHTML = 'Loading…';
-  $('#rollingApplyBtn').disabled = true;
-  try{
-    const r = await api('GET','/api/admin/rolling-schedule/preview');
-    _rollingPreviewCount = r.totalCreated;
-    if(!r.totalCreated){
-      $('#rollingScheduleOut').innerHTML = '<p>Nothing to add — every active contract already has the next 12 months populated. ✔</p>';
-      return;
-    }
-    $('#rollingScheduleOut').innerHTML = `<p><b>${r.totalCreated} visit(s)</b> would be added across ${r.perClient.length} contract(s) (${r.contractsChecked} active contract(s) checked):</p>
-      <table><tr><th>Client</th><th>Program</th><th>Would add</th></tr>` +
-      r.perClient.map(c=>`<tr><td>${clientLink(c.client, c.clientId)}</td>
-        <td>${esc(c.program||'—')}</td>
-        <td class="small">${c.visits.map(v=>`${esc(v.cycle)} (due ${fmt(v.due)})`).join(', ')}</td></tr>`).join('') +
-      `</table>
-      ${r.capped.length?`<p class="small" style="color:var(--bad)">⚠ Hit the safety cap (over a decade stale — needs a manual look, list above may be incomplete for): ${esc(r.capped.join(', '))}</p>`:''}`;
-    const btn = $('#rollingApplyBtn'); btn.disabled = false; btn.textContent = `Apply — create ${r.totalCreated} visit(s)`;
-  }catch(e){ $('#rollingScheduleOut').innerHTML = '<p>Could not load.</p>'; }
-}
-async function applyRollingSchedule(){
-  if(!(await uiConfirm(`Create ${_rollingPreviewCount} visit(s) across every active contract that needs them, exactly as shown in the preview? This can be cleaned up afterward with Delete/Regenerate if anything looks wrong, but it's a real write to every active contract at once.`,'Apply'))) return;
-  try{
-    const r = await api('POST','/api/admin/rolling-schedule/run-now',{});
-    toast(`Created ${r.totalCreated} visit(s) across ${r.perClient.length} contract(s)`);
-    await refresh(); await loadRollingSchedulePreview();
-  }catch(e){ uiAlert(e.message||'Apply failed'); }
-}
 async function loadTeamMismatchAudit(){
   try{
     const r = await api('GET','/api/admin/team-mismatch-audit');
@@ -4747,289 +4683,6 @@ async function repairTeamMismatches(n){
   if(!(await uiConfirm(`Relabel ${n} open visit(s) to their coach's current team? Completed visits are not touched. Each one will move to the correct lead's lists.`,'Fix teams'))) return;
   try{ const r = await api('POST','/api/admin/team-mismatch-repair',{}); toast(`Relabelled ${r.fixed} visit(s)`); await refresh(); await loadTeamMismatchAudit(); }
   catch(e){ uiAlert(e.message||'Repair failed'); }
-}
-async function loadDuplicateVisitsAudit(){
-  try{
-    const r = await api('GET','/api/admin/duplicate-visits-audit');
-    if(!r.count){ $('#dupVisitsOut').innerHTML = '<p>None found. ✔</p>'; return; }
-    $('#dupVisitsOut').innerHTML = `<p><b>${r.count} stray visit(s)</b> across ${r.contracts.length} contract(s):</p>
-      <table><tr><th>Client</th><th>Program</th><th>Duplicate cycles</th></tr>` +
-      r.contracts.map(c=>`<tr><td>${clientLink(c.client, c.clientId)}</td>
-        <td>${esc(c.program||'—')}</td>
-        <td class="small">${c.duplicates.map(d=>`${esc(d.cycle)} (due ${fmt(d.due)})`).join(', ')}</td></tr>`).join('') +
-      `</table>
-      <div class="controls" style="margin-top:10px"><button class="btn danger" onclick="cleanupDuplicateVisits(${r.count})">Clean up all ${r.count} stray visit(s)</button></div>`;
-  }catch(e){ $('#dupVisitsOut').innerHTML = '<p>Could not load.</p>'; }
-}
-async function cleanupDuplicateVisits(expectedCount){
-  if(!(await uiConfirm(`Delete ${expectedCount} stray duplicate visit(s) across every client? Each one is a not-yet-scheduled visit whose cycle number is already completed under the same contract — this can't be undone.`,'Clean up'))) return;
-  try{
-    const r = await api('POST','/api/admin/duplicate-visits-cleanup',{});
-    toast(`Deleted ${r.deleted} stray visit(s) across ${r.affectedContracts.length} contract(s)`);
-    await refresh(); await loadDuplicateVisitsAudit();
-  }catch(e){ uiAlert(e.message||'Cleanup failed'); }
-}
-async function loadPhantomContractsAudit(){
-  try{
-    const r = await api('GET','/api/admin/phantom-contracts-audit');
-    let h = '';
-    if(!r.count) h += '<p>None found. ✔</p>';
-    else h += `<p><b>${r.count} phantom contract(s)</b> ready to merge:</p>
-      <table><tr><th>Client</th><th>Program</th><th>Started</th><th>Real contract</th><th>Shell</th></tr>` +
-      r.pairs.map(p=>`<tr><td>${clientLink(p.client, p.clientId)}</td>
-        <td>${esc(p.program||'—')}</td><td class="mono">${fmt(p.startDate)}</td>
-        <td class="small">#${p.realContractId} — $${p.realPrice} <span class="mono">${esc(p.realKeap)}</span></td>
-        <td class="small">#${p.shellContractId}</td></tr>`).join('') +
-      `</table>
-      <div class="controls" style="margin-top:10px"><button class="btn danger" onclick="cleanupPhantomContracts(${r.count})">Merge &amp; archive all ${r.count} phantom(s)</button></div>`;
-    if(r.manualReviewCount){
-      h += `<p style="margin-top:14px"><b>${r.manualReviewCount} pair(s) need manual review</b> — both contracts are unpriced/unlinked, so there's no clear "real" one to keep:</p>
-        <table><tr><th>Client</th><th>Program</th><th>Started</th><th>Contract IDs</th></tr>` +
-        r.manualReview.map(g=>`<tr><td>${clientLink(g.client, g.clientId)}</td>
-          <td>${esc(g.program||'—')}</td><td class="mono">${fmt(g.startDate)}</td>
-          <td class="small">${g.contractIds.map(id=>'#'+id).join(', ')}</td></tr>`).join('') +
-        `</table>`;
-    }
-    $('#phantomContractsOut').innerHTML = h;
-  }catch(e){ $('#phantomContractsOut').innerHTML = '<p>Could not load.</p>'; }
-}
-async function cleanupPhantomContracts(expectedCount){
-  if(!(await uiConfirm(`Merge & archive ${expectedCount} phantom contract(s)? Any visits sitting on a shell move onto its matching real contract first, then the shell is archived — not deleted, and restorable from that client's profile at any time.`,'Merge & archive'))) return;
-  try{
-    const r = await api('POST','/api/admin/phantom-contracts-cleanup',{});
-    toast(`Archived ${r.archived} phantom contract(s), moved ${r.visitsMoved} visit(s)`);
-    await refresh(); await loadPhantomContractsAudit();
-  }catch(e){ uiAlert(e.message||'Cleanup failed'); }
-}
-async function loadContractSplitsAudit(){
-  try{
-    const r = await api('GET','/api/admin/contract-splits-audit');
-    if(!r.count){ $('#contractSplitsOut').innerHTML = '<p>None found. ✔</p>'; return; }
-    $('#contractSplitsOut').innerHTML = `<p><b>${r.count} client(s)</b> with 2+ active contracts:</p>
-      <table><tr><th>Client</th><th>Primary (kept)</th><th>Secondary (would fold in)</th><th></th></tr>` +
-      r.rows.map(g=>`<tr><td>${clientLink(g.client, g.clientId)}</td>
-        <td class="small">#${g.primary.contractId} ${esc(g.primary.program||'—')} ${g.primary.price?'$'+g.primary.price:''} ${g.primary.keapSubscriptionId?`<span class="mono">${esc(g.primary.keapSubscriptionId)}</span>`:''} (${g.primary.visits} visits)</td>
-        <td class="small">${g.moveFrom.map(o=>`#${o.contractId} ${esc(o.program||'—')}${o.wouldMove.length?' — would move: '+o.wouldMove.join(', '):' — nothing to move'}`).join('<br>')}</td>
-        <td><button class="btn tiny" onclick='contractSplitPreviewDlg(${g.clientId},${g.primary.contractId},${JSON.stringify(g.moveFrom.map(o=>o.contractId))},"${esc(g.client).replace(/"/g,'&quot;')}")'>Review merge</button></td>
-        </tr>`).join('') +
-      `</table>`;
-  }catch(e){ $('#contractSplitsOut').innerHTML = '<p>Could not load.</p>'; }
-}
-async function contractSplitPreviewDlg(clientId, primaryId, secondaryIds, clientName){
-  let plan;
-  try{ plan = await api('POST','/api/admin/contract-splits/preview',{clientId,primaryId,secondaryIds}); }
-  catch(e){ uiAlert(e.message||'Preview failed'); return; }
-  const moves = [
-    plan.keapMove ? `Keap subscription <span class="mono">${esc(plan.keapMove.keapSubscriptionId)}</span> moves onto the primary` : null,
-    plan.priceMove ? `Price $${plan.priceMove.price} moves onto the primary` : null,
-    plan.firstPayMove ? `First-pay date ${fmt(plan.firstPayMove.firstPayDate)} moves onto the primary` : null,
-  ].filter(Boolean);
-  openDlg(`<h3>Merge contracts — ${esc(clientName)}</h3>
-    <p class="small">Primary: contract #${plan.primaryId}. Folding in: ${plan.secondaryIds.map(id=>'#'+id).join(', ')}.</p>
-    ${moves.length?`<ul class="small">${moves.map(m=>`<li>${m}</li>`).join('')}</ul>`:'<p class="small">Nothing to carry over onto the primary — it already has price/Keap link/first-pay date.</p>'}
-    <p class="small">${plan.completed.length} completed visit(s) move over unchanged. ${plan.relabeled.length} not-yet-completed visit(s) get renumbered to read as one continuous cycle.${plan.dropped.length?` ${plan.dropped.length} visit(s) that would collide within 45 days of another are dropped (the calendar-placed one wins).`:''}</p>
-    <p class="small" style="color:var(--muted)">The secondary contract(s) are marked completed with a permanent link to the primary — never deleted.</p>
-    <div class="dlgrow"><button class="btn" onclick="closeDlg()">Cancel</button>
-      <button class="btn danger" onclick='applyContractSplitMerge(${clientId},${primaryId},${JSON.stringify(secondaryIds)})'>Merge</button></div>`);
-}
-async function applyContractSplitMerge(clientId, primaryId, secondaryIds){
-  try{
-    const r = await api('POST','/api/admin/contract-splits/apply',{clientId,primaryId,secondaryIds});
-    closeDlg();
-    toast(`Merged ${r.plan.secondaryIds.length} contract(s) into #${r.plan.primaryId}`);
-    await refresh(); await loadContractSplitsAudit();
-  }catch(e){ uiAlert(e.message||'Merge failed'); }
-}
-async function loadOrphanedVisitsAudit(){
-  try{
-    const r = await api('GET','/api/admin/orphaned-visits-audit');
-    if(!r.count){ $('#orphanedVisitsOut').innerHTML = '<p>None found. ✔</p>'; return; }
-    $('#orphanedVisitsOut').innerHTML = `<p><b>${r.count} orphaned visit(s)</b> — ${r.byConfidence.high} high confidence, ${r.byConfidence.ambiguous} ambiguous, ${r.byConfidence.none} no match:</p>
-      <table><tr><th>Client</th><th>Program</th><th>Due</th><th>Confidence</th><th>Reason</th></tr>` +
-      r.rows.map(v=>`<tr><td>${clientLink(v.client, v.clientId)}</td>
-        <td>${esc(v.program||'—')}</td><td class="mono">${fmt(v.due)}</td>
-        <td>${v.confidence==='high'?'<span class="pill p-done">high</span>':v.confidence==='ambiguous'?'<span class="pill p-due">ambiguous</span>':'<span class="pill p-over">none</span>'}</td>
-        <td class="small">${esc(v.reason)}</td></tr>`).join('') +
-      `</table>
-      ${r.byConfidence.high?`<div class="controls" style="margin-top:10px"><button class="btn" onclick="applyOrphanedVisitsLink(${r.byConfidence.high})">Link all ${r.byConfidence.high} high-confidence visit(s)</button></div>`:''}`;
-  }catch(e){ $('#orphanedVisitsOut').innerHTML = '<p>Could not load.</p>'; }
-}
-async function applyOrphanedVisitsLink(expectedCount){
-  if(!(await uiConfirm(`Link ${expectedCount} high-confidence orphaned visit(s) to their one matching contract? Ambiguous and no-match visits are never touched.`,'Link'))) return;
-  try{
-    const r = await api('POST','/api/admin/orphaned-visits/apply',{});
-    toast(`Linked ${r.linkedCount} visit(s)`);
-    await refresh(); await loadOrphanedVisitsAudit();
-  }catch(e){ uiAlert(e.message||'Link failed'); }
-}
-async function loadCadenceChangeAudit(){
-  $('#cadenceChangeOut').innerHTML = 'Checking against Keap…';
-  try{
-    const r = await api('GET','/api/admin/cadence-change-audit');
-    let h = '';
-    if(r.errors && r.errors.length) h += `<p class="small" style="color:var(--bad,#c23b3b)">${r.errors.length} error(s): ${r.errors.slice(0,5).map(esc).join('; ')}${r.errors.length>5?'…':''}</p>`;
-    if(!r.changes.length) h += `<p>Checked ${r.checked} contract(s) — no cadence mismatches. ✔</p>`;
-    else h += `<p>Checked ${r.checked} contract(s) — <b>${r.changes.length} mismatch(es):</b></p>
-      <table><tr><th>Client</th><th>Current</th><th>Keap implies</th><th>Basis</th><th></th></tr>` +
-      r.changes.map(c=>`<tr><td>${clientLink(c.client, c.clientId)}</td>
-        <td>${esc(c.currentProgram||'—')}</td><td><b>${esc(c.suggestedProgram)}</b></td><td class="small">${esc(c.basis)}</td>
-        <td><button class="btn tiny primary" onclick="programChangeDlg(${c.contractId},'${esc(c.currentProgram||'').replace(/'/g,"\\'")}',null,'${esc(c.suggestedProgram).replace(/'/g,"\\'")}',null,'keap')">Review schedule change</button></td></tr>`).join('') +
-      `</table><p class="small" style="color:var(--muted)">Each flagged client's profile also shows this as a banner. "Review schedule change" previews exactly which visits are kept, relabelled, removed and created before anything is applied.</p>`;
-    $('#cadenceChangeOut').innerHTML = h;
-  }catch(e){ $('#cadenceChangeOut').innerHTML = '<p>Could not load.</p>'; }
-}
-async function loadSheetRecon2026(){
-  const el=$('#sheetReconOut'); if(!el) return;
-  try{
-    const r=await api('GET','/api/admin/sheet-recon-2026'); const t=r.totals;
-    window._recon=r;
-    let h=`<div class="recon-kpis">
-      <span><b>${t.sheetVisits}</b> sheet visits</span>
-      <span><b>${t.matchedClients}</b> clients</span>
-      <span class="rk-good"><b>${t.place}</b> place</span>
-      <span class="rk-warn"><b>${t.extra}</b> extra</span>
-      <span class="rk-info"><b>${t.carryover}</b> carryover</span>
-      <span class="rk-mut"><b>${t.unscheduled}</b> unscheduled cycles</span>
-      <span class="rk-bad"><b>${t.unmatched}</b> unmatched</span></div>
-      <div class="controls" style="margin:12px 0 2px">
-        <button class="btn danger" onclick="applySheetRecon2026()">Apply to calendar</button>
-        <span class="small" style="color:var(--muted)">Places ${t.place}, creates ${t.extra+t.carryover} extra/carryover, deletes ${t.place+t.extra+t.carryover} superseded blocks. Placed only — past visits become “confirm completed” to-dos.</span>
-      </div>
-      <div class="controls" style="margin:6px 0"><label class="small">Show
-        <select id="reconFilter" onchange="renderReconTable()">
-          <option value="all">everything</option>
-          <option value="place">place onto a cycle</option>
-          <option value="extra">extra (over cadence)</option>
-          <option value="carryover">carryover</option>
-          <option value="unscheduled">unscheduled cycles</option>
-        </select></label></div>
-      <div id="reconTableOut"></div>`;
-    if(r.unmatched.length){
-      h+=`<h3 style="margin:18px 0 6px;font-size:14px">Unmatched sheet labels (${r.unmatched.length}) — name variants to map or non-LID</h3>
-        <div class="recon-scroll"><table class="recon-tbl"><tr><th>Week</th><th>Coach</th><th>Sheet label</th></tr>`+
-        r.unmatched.map(u=>`<tr><td>${fmtW(u.week)}</td><td>${esc(u.coach)}</td><td>${esc(u.label)}</td></tr>`).join('')+`</table></div>`;
-    }
-    el.innerHTML=h; renderReconTable();
-  }catch(e){ el.innerHTML='<p>Could not load.</p>'; }
-}
-async function applySheetRecon2026(){
-  const r=window._recon; if(!r){ await loadSheetRecon2026(); return; }
-  const t=r.totals;
-  const msg=`Apply the 2026 schedule to the calendar?\n\n`+
-    `• Place ${t.place} visits onto their cadence cycle (coach + week from the sheet)\n`+
-    `• Create ${t.extra} extra + ${t.carryover} carryover visit(s) on the client's existing contract\n`+
-    `• Delete ${t.place+t.extra+t.carryover} superseded "from sheet" blocks\n\n`+
-    `Visits are PLACED, not marked complete — past ones appear on your "Confirm completed" to-do on Today. Unscheduled cycles (${t.unscheduled}) and unmatched labels (${t.unmatched}) are left alone.`;
-  if(!(await uiConfirm(msg,'Apply to calendar'))) return;
-  try{
-    const res=await api('POST','/api/admin/sheet-recon-2026/apply',{});
-    toast(`Applied — ${res.placed} placed, ${res.created} created, ${res.blocksDeleted} blocks removed`);
-    await refresh(); await loadSheetRecon2026();
-  }catch(e){ uiAlert(e.message||'Apply failed'); }
-}
-function reconNote(x){
-  if(x.type==='place') return (x.alreadyPlaced?'already on calendar · ':'')+(x.completed?'cycle already completed · ':'')+(x.past?'past week (likely already done)':'would place on this week');
-  if(x.type==='extra') return 'over cadence — sheet plans more than the contract';
-  if(x.type==='carryover') return '2025 make-up — becomes an extra tracked visit';
-  if(x.type==='unscheduled') return 'cadence cycle with no sheet visit — stays to-schedule';
-  return '';
-}
-function renderReconTable(){
-  const r=window._recon; if(!r) return;
-  const out=$('#reconTableOut'); if(!out) return;
-  const f=($('#reconFilter')||{}).value||'all';
-  const rows=[];
-  for(const p of r.plan) for(const it of p.items) if(f==='all'||it.type===f) rows.push(Object.assign({client:p.client},it));
-  const chip=t=>`<span class="rchip r-${t}">${t}</span>`;
-  let h=`<div class="recon-scroll"><table class="recon-tbl">
-    <tr><th>Client</th><th>Type</th><th>Week</th><th>Coach</th><th>Sheet label</th><th>Cadence cycle</th><th>Note</th></tr>`;
-  h+=rows.map(x=>`<tr>
-    <td>${esc(x.client)}</td><td>${chip(x.type)}</td>
-    <td>${x.week?fmtW(x.week):'—'}</td><td>${x.coach?esc(x.coach):'—'}</td>
-    <td>${x.label?esc(x.label):'—'}</td>
-    <td>${x.cycle?esc(x.cycle)+(x.due?` <span class="small" style="color:var(--muted)">(due ${fmt(x.due)})</span>`:''):'—'}</td>
-    <td class="small">${reconNote(x)}</td></tr>`).join('');
-  h+=`</table></div><p class="small" style="margin-top:6px">${rows.length} row(s)${f!=='all'?` · filtered to “${f}”`:''}</p>`;
-  out.innerHTML=h;
-}
-async function importSheet2026(){
-  const inp=$('#sheetCsvFile'); const f=inp&&inp.files&&inp.files[0];
-  if(!f){ toast('Choose a CSV file first'); return; }
-  $('#resyncOut').innerHTML='Importing…';
-  try{
-    const csv=await f.text();
-    const r=await api('POST','/api/admin/sheet-2026/import',{csv, filename:f.name});
-    toast(`Imported ${r.visitCells} visit cell(s) from ${f.name}`);
-    await loadResyncPreview();
-  }catch(e){ $('#resyncOut').innerHTML='<p style="color:var(--bad)">'+esc(e.message||'Import failed')+'</p>'; }
-}
-async function loadResyncPreview(){
-  const el=$('#resyncOut'); if(!el) return;
-  try{
-    const r=await api('GET','/api/admin/sheet-2026/resync-preview');
-    if(!r||!r.imported){ el.innerHTML='<p class="small" style="color:var(--muted)">No CSV imported yet — upload one above to preview the re-sync.</p>'; return; }
-    if(r.error){ el.innerHTML='<p style="color:var(--bad)">'+esc(r.error)+'</p>'; return; }
-    window._resync=r; const s=r.summary;
-    let h=`<p class="small" style="color:var(--muted)">Imported ${esc(r.filename||'')} · ${r.uploadedAt?esc(r.uploadedAt.slice(0,16).replace('T',' ')):''}</p>
-      <div class="recon-kpis">
-        <span><b>${s.visitsAfterDedupe}</b> visits (deduped)</span>
-        <span><b>${s.matchedClients}</b> clients</span>
-        <span class="rk-good"><b>${s.place}</b> place</span>
-        <span class="rk-warn"><b>${s.extra}</b> extra</span>
-        <span class="rk-info"><b>${s.carryover}</b> carryover</span>
-        <span class="rk-mut"><b>${s.unscheduled}</b> unscheduled</span>
-        <span class="rk-bad"><b>${s.unmatchedLabelCount}</b> unmatched</span>
-      </div>
-      <p class="small" style="margin:8px 0"><b>${s.sameWeekDoubles}</b> same-week two-coach visit(s) collapsed to one — ${s.coVisitsCollapsed} rider visit(s) no longer counted.${(s.unmatchedCoaches&&s.unmatchedCoaches.length)?` <span style="color:var(--muted)">Unmatched coaches: ${s.unmatchedCoaches.map(esc).join(', ')}.</span>`:''}</p>`;
-    if(r.doubles&&r.doubles.length){
-      h+=`<details style="margin:6px 0"><summary class="small" style="cursor:pointer">Same-week doubles (${r.doubles.length})</summary>
-        <div class="recon-scroll" style="margin-top:6px"><table class="recon-tbl"><tr><th>Client</th><th>Week</th><th>Both coaches — one counts</th></tr>`+
-        r.doubles.map(d=>`<tr><td>${esc(d.client)}</td><td>${fmtW(d.week)}</td><td>${d.coaches.map(esc).join('  +  ')}</td></tr>`).join('')+`</table></div></details>`;
-    }
-    h+=`<div class="controls" style="margin:12px 0 2px">
-        <button class="btn danger" onclick="applyResync2026()">Apply</button>
-        <span class="small" style="color:var(--muted)">Corrects ${s.place} existing visit(s), creates ${s.extra+s.carryover} new linked visit(s)${s.skippedInactiveNew?`, skips ${s.skippedInactiveNew} for departed/notice-given clients`:''}. Nothing completed is ever touched.</span>
-      </div>
-      <div class="controls" style="margin:10px 0 4px"><label class="small">Show
-      <select id="resyncFilter" onchange="renderResyncTable()">
-        <option value="all">everything</option><option value="place">place onto a cycle</option>
-        <option value="extra">extra (over cadence)</option><option value="carryover">carryover</option>
-        <option value="unscheduled">unscheduled cycles</option></select></label></div>
-      <div id="resyncTableOut"></div>`;
-    if(r.unmatchedLabels&&r.unmatchedLabels.length){
-      h+=`<details style="margin-top:10px"><summary class="small" style="cursor:pointer">Unmatched labels (${r.unmatchedLabels.length}) — name variants or non-LID</summary>
-        <div class="small" style="margin-top:6px;color:var(--muted)">${r.unmatchedLabels.map(esc).join('  ·  ')}</div></details>`;
-    }
-    el.innerHTML=h; renderResyncTable();
-  }catch(e){ el.innerHTML='<p>Could not load preview.</p>'; }
-}
-async function applyResync2026(){
-  const r=window._resync; if(!r){ await loadResyncPreview(); return; }
-  const s=r.summary;
-  const msg=`Apply the 2026 schedule re-sync?\n\n`+
-    `• Correct the scheduled week/coach on ${s.place} existing visit(s) — no new rows\n`+
-    `• Create ${s.extra} extra + ${s.carryover} carryover visit(s), each linked to the client's existing contract\n`+
-    (s.skippedInactiveNew?`• Skip ${s.skippedInactiveNew} of those for clients who've cancelled or given notice — nothing new gets created for them\n`:'')+
-    `\nUnscheduled cycles (${s.unscheduled}) and unmatched labels (${s.unmatchedLabelCount}) are left alone. Nothing completed is ever touched. Safe to re-apply any time you re-upload an updated sheet.`;
-  if(!(await uiConfirm(msg,'Apply'))) return;
-  try{
-    const res=await api('POST','/api/admin/sheet-2026/apply',{});
-    toast(`Applied — ${res.placed} placed, ${res.created} created, ${res.cleared} re-placed, ${res.skipped} skipped`);
-    await refresh(); await loadResyncPreview();
-  }catch(e){ uiAlert(e.message||'Apply failed'); }
-}
-function renderResyncTable(){
-  const r=window._resync; if(!r) return; const out=$('#resyncTableOut'); if(!out) return;
-  const f=(($('#resyncFilter')||{}).value)||'all';
-  const rows=[]; for(const p of r.plan) for(const it of p.items) if(f==='all'||it.type===f) rows.push(Object.assign({client:p.client},it));
-  const chip=t=>`<span class="rchip r-${t}">${t}</span>`;
-  let h=`<div class="recon-scroll"><table class="recon-tbl"><tr><th>Client</th><th>Type</th><th>Week</th><th>Coach</th><th>Cadence cycle</th></tr>`;
-  h+=rows.map(x=>`<tr><td>${esc(x.client)}</td><td>${chip(x.type)}</td>
-    <td>${x.week?fmtW(x.week):'—'}</td>
-    <td>${x.coach?esc(x.coach)+(x.coCount?` <span class="small" style="color:var(--muted)" title="riding along, not counted">+${x.coCount}</span>`:''):'—'}</td>
-    <td>${x.cycle?esc(x.cycle)+(x.due?` <span class="small" style="color:var(--muted)">(due ${fmt(x.due)})</span>`:''):'—'}</td></tr>`).join('');
-  h+=`</table></div><p class="small" style="margin-top:6px">${rows.length} row(s)</p>`;
-  out.innerHTML=h;
 }
 async function loadClientHistoryPeriods(){
   try{
@@ -5314,7 +4967,7 @@ async function runNightlyNow(){
       `Digest emailed to ${r.digestSentTo||0} of ${r.digestAttempted||0} admin(s).`,
     ];
     $('#maintenanceOut').innerHTML = `<ul style="margin:0;padding-left:18px">${lines.map(l=>`<li>${l}</li>`).join('')}</ul>`;
-    await loadRevenueHistory(); await loadDeletedClients(); await loadBackupStatus(); await loadDuplicateVisitsAudit(); await loadPhantomContractsAudit(); await loadContractSplitsAudit(); await loadOrphanedVisitsAudit();
+    await loadRevenueHistory(); await loadDeletedClients(); await loadBackupStatus();
   }catch(e){ $('#maintenanceOut').innerHTML = `<p>Run failed: ${esc(e.message||e)}</p>`; }
   finally{ if(btn){btn.disabled=false;btn.textContent='Run full nightly check now';} }
 }
