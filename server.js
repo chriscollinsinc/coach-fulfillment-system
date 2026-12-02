@@ -244,13 +244,13 @@ function parseStores(raw){
   try{ const a = JSON.parse(raw || '[]'); return Array.isArray(a) ? a.filter(s => typeof s === 'string') : []; }
   catch(_){ return []; }
 }
-function createContractAndVisits({ clientName, program, n, first, firstPayDate, team, source, keapSubscriptionId, price, keapCompanyId, company_id, stores, actorEmail }){
+function createContractAndVisits({ clientName, program, n, first, firstPayDate, team, source, keapSubscriptionId, price, keapCompanyId, company_id, stores, actorEmail, status = 'active', startDate }){
   const clientId = resolveClient(clientName, { billing_start: first, keap_id: keapCompanyId || '', fromKeap: source === 'keap' });
   if(company_id) db.prepare('UPDATE clients SET company_id=? WHERE id=?').run(company_id, clientId);
   const storeList = normStores(stores);
   const cr = db.prepare(`INSERT INTO contracts(client_id,program,visits,start_date,price,status,source,keap_subscription_id,first_pay_date,stores,created)
     VALUES(?,?,?,?,?,?,?,?,?,?,?)`)
-    .run(clientId, program, n, first, price ?? null, 'active', source || 'app', keapSubscriptionId || null, firstPayDate || null, storeList.length ? JSON.stringify(storeList) : null, new Date().toISOString());
+    .run(clientId, program, n, startDate || first, price ?? null, status, source || 'app', keapSubscriptionId || null, firstPayDate || null, storeList.length ? JSON.stringify(storeList) : null, new Date().toISOString());
   const contractId = Number(cr.lastInsertRowid);
   const iv = INTERVAL[program] ?? 3;
   const ids = [];
@@ -260,7 +260,7 @@ function createContractAndVisits({ clientName, program, n, first, firstPayDate, 
       VALUES(?,?,?,?,?,?,?,?,?)`).run(clientName.trim(), program, `${k+1} of ${n}`, d.toISOString().slice(0,10), team, source || 'app', new Date().toISOString().slice(0,10), clientId, contractId);
     ids.push(Number(r.lastInsertRowid));
   }
-  log(actorEmail || 'system', 'contract.create', { client: clientName, program, n, first, team, source });
+  log(actorEmail || 'system', 'contract.create', { client: clientName, program, n, first, team, source, status });
   return { clientId, contractId, ids };
 }
 
@@ -354,6 +354,7 @@ route('GET', /^\/api\/state$/, ['admin','lead','sales','coach'], (req, res, m, b
   };
   if(user.role === 'admin' || user.role === 'lead'){
     out.pendingClientCount = db.prepare("SELECT COUNT(*) c FROM pending_clients WHERE status='pending'").get().c;
+    out.windupCount = db.prepare("SELECT COUNT(*) c FROM contracts c JOIN clients cl ON cl.id=c.client_id WHERE c.status='upcoming' AND c.archived_at IS NULL AND cl.deleted_at IS NULL").get().c;
   }
   if(user.role === 'admin'){
     out.users = db.prepare('SELECT id,email,name,role,team,coach_id,active FROM users ORDER BY role,name').all();
@@ -1802,12 +1803,161 @@ function matchHoldForName(name){
   return { id: best.hold.id, name: best.hold.name, program: best.hold.program, weeks: holdWeeks(best.hold),
     coachId: best.hold.coach_id, coachName: c ? c.name : best.hold.coach_id, team: c ? c.team : null };
 }
+/* ---------- Wind-up (Mike, 2026-12-01) ----------
+ * The mirror of wind-down. A client has signed and starts within ~60 days, but the app only
+ * learns about a client when Keap's nightly sweep sees an active subscription. A wind-up
+ * creates the client now with an 'upcoming' contract and its visit cycle, assigned to a
+ * team / coach, so the visits can be planned on the calendar ahead of time. Nothing else
+ * counts it yet: revenue, coaching calls owed, month-end and health all look for 'active'.
+ * When Keap's subscription arrives it shows in Unassigned Clients as "Matches wind-up", and
+ * one click confirms it ONTO the upcoming contract — same contract, same visits and booked
+ * weeks — which becomes active with Keap's price and start date. */
+function windupRows(){
+  return db.prepare(`SELECT c.id AS contract_id, c.client_id, cl.name AS client, cl.keap_id, cl.company_id, cl.assigned_coach_id, co.name AS coach, co.team AS coach_team,
+      c.program, c.visits, c.start_date, c.windup_by, c.windup_at, c.stores,
+      (SELECT COUNT(*) FROM visits v WHERE v.contract_id=c.id) AS visit_count,
+      (SELECT COUNT(*) FROM visits v WHERE v.contract_id=c.id AND v.cal_week IS NOT NULL) AS placed,
+      (SELECT MIN(v.due) FROM visits v WHERE v.contract_id=c.id) AS first_due,
+      (SELECT v.team FROM visits v WHERE v.contract_id=c.id LIMIT 1) AS team
+    FROM contracts c JOIN clients cl ON cl.id=c.client_id LEFT JOIN coaches co ON co.id=cl.assigned_coach_id
+    WHERE c.status='upcoming' AND c.archived_at IS NULL AND cl.deleted_at IS NULL ORDER BY c.start_date, cl.name`).all();
+}
+function matchWindupForPending(pc){
+  const rows = windupRows(); if(!rows.length) return null;
+  let hit = null;
+  if(pc.keap_company_id) hit = rows.find(w => String(w.keap_id || '') === String(pc.keap_company_id) || String(w.company_id || '') === String(pc.keap_company_id));
+  const name = pc.company_name || pc.contact_name || '';
+  if(!hit && name){
+    const key = normName(name);
+    hit = rows.find(w => normName(w.client) === key) || null;
+    if(!hit){
+      // Same token-overlap rule as the soft-pencil hold matcher.
+      const toks = new Set(key.split(' ').filter(t => t.length > 1));
+      let best = null;
+      for(const w of rows){
+        const wt = normName(w.client).split(' ').filter(t => t.length > 1);
+        if(!wt.length || !toks.size) continue;
+        const small = wt.length <= toks.size ? wt : [...toks], large = new Set(wt.length <= toks.size ? [...toks] : wt);
+        const score = small.filter(t => large.has(t)).length / small.length;
+        if(score >= 0.6 && (!best || score > best.score)) best = { score, w };
+      }
+      hit = best ? best.w : null;
+    }
+  }
+  if(!hit) return null;
+  return { contractId: hit.contract_id, clientId: hit.client_id, clientName: hit.client, program: hit.program, visits: hit.visit_count, placed: hit.placed,
+    start: hit.start_date, coach: hit.coach, team: hit.team || hit.coach_team };
+}
+route('GET', /^\/api\/windups$/, ['admin','lead','sales','coach'], (req, res) => {
+  const today = new Date().toISOString().slice(0,10);
+  const pending = db.prepare("SELECT * FROM pending_clients WHERE status='pending'").all();
+  const rows = windupRows().map(w => {
+    const pm = pending.find(pc => { const m = matchWindupForPending(pc); return m && m.contractId === w.contract_id; });
+    return { ...w, team: w.team || w.coach_team, overdue: !!(w.start_date && w.start_date < today), days_to_start: w.start_date ? Math.round((new Date(w.start_date) - new Date(today)) / 864e5) : null,
+      keap_waiting: pm ? { id: pm.id, company: pm.company_name, start: pm.start_date, amount: pm.billing_amount } : null };
+  });
+  send(res, 200, rows);
+});
+route('POST', /^\/api\/windups$/, ['admin','lead'], (req, res, m, body, user) => {
+  const client = String(body.client || '').trim();
+  const program = String(body.program || '');
+  const n = program === 'Coaching Only' ? 0 : +body.n;
+  const start = body.start, first = body.first || null, team = body.team, coachId = body.coachId || null;
+  if(!client) return err(res, 400, 'Client name required');
+  if(!(program in CYCLE_LEN)) return err(res, 400, 'Pick a program');
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(start || '')) return err(res, 400, 'Planned start date required');
+  if(program !== 'Coaching Only' && (!(n > 0) || !/^\d{4}-\d{2}-\d{2}$/.test(first || ''))) return err(res, 400, 'Number of visits and first visit due date required');
+  if(!team) return err(res, 400, 'Team required');
+  if(!canEditTeam(user, team)) return err(res, 403, 'You can only set up wind-ups for your own team');
+  if(coachId){ const c = getCoach(coachId); if(!c || !c.active) return err(res, 400, 'unknown coach'); if(c.team !== team) return err(res, 400, `${c.name} isn't on Team ${team}`); }
+  // Never stack a second wind-up, or a wind-up on top of a live client.
+  const existing = db.prepare('SELECT * FROM clients WHERE norm=? AND deleted_at IS NULL').get(normName(client));
+  if(existing){
+    if(db.prepare("SELECT 1 FROM contracts WHERE client_id=? AND status='upcoming' AND archived_at IS NULL").get(existing.id)) return err(res, 409, `${existing.name} already has a wind-up`);
+    if(db.prepare("SELECT 1 FROM contracts WHERE client_id=? AND status='active' AND archived_at IS NULL").get(existing.id)) return err(res, 409, `${existing.name} already has an active contract — use Change Program or a new contract instead`);
+  }
+  const isNew = !existing;
+  const { clientId, contractId, ids } = createContractAndVisits({
+    clientName: client, program, n, first: first || start, startDate: start, team, source: 'windup', status: 'upcoming',
+    keapCompanyId: body.keap_company_id || '', company_id: body.keap_company_id || null, stores: body.stores, actorEmail: user.email });
+  const now = new Date().toISOString();
+  db.prepare('UPDATE contracts SET windup_by=?, windup_at=? WHERE id=?').run(user.email, now, contractId);
+  // A brand-new client's billing start is the planned start until Keap says otherwise.
+  if(isNew) db.prepare("UPDATE clients SET billing_start=? WHERE id=?").run(start, clientId);
+  db.prepare("UPDATE clients SET status='active' WHERE id=?").run(clientId);
+  if(coachId) db.prepare('UPDATE clients SET assigned_coach_id=? WHERE id=?').run(coachId, clientId);
+  log(user.email, 'windup.create', { client, clientId, contractId, program, n, start, first, team, coachId });
+  send(res, 200, { ok: true, clientId, contractId, visits: ids.length });
+});
+route('PATCH', /^\/api\/windups\/(\d+)$/, ['admin','lead'], (req, res, m, body, user) => {
+  const c = db.prepare("SELECT * FROM contracts WHERE id=? AND status='upcoming'").get(+m[1]);
+  if(!c) return err(res, 404, 'Not a wind-up (it may already be confirmed or cancelled)');
+  const team = (db.prepare('SELECT team FROM visits WHERE contract_id=? LIMIT 1').get(c.id) || {}).team;
+  if(team && !canEditTeam(user, team)) return err(res, 403, 'Not your team');
+  if(body.start !== undefined){
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(body.start || '')) return err(res, 400, 'bad date');
+    db.prepare('UPDATE contracts SET start_date=? WHERE id=?').run(body.start, c.id);
+  }
+  if(body.coachId !== undefined){
+    const coachId = body.coachId || null;
+    if(coachId){ const co = getCoach(coachId); if(!co || !co.active) return err(res, 400, 'unknown coach'); if(!canEditTeam(user, co.team)) return err(res, 403, 'Coach is not on your team'); }
+    db.prepare('UPDATE clients SET assigned_coach_id=? WHERE id=?').run(coachId, c.client_id);
+  }
+  log(user.email, 'windup.edit', { contractId: c.id, start: body.start, coachId: body.coachId });
+  send(res, 200, { ok: true });
+});
+/* Deal fell through: remove the planned visits (and any weeks they held) and cancel the
+   upcoming contract. A client that only ever existed for this wind-up is archived too. */
+route('POST', /^\/api\/windups\/(\d+)\/cancel$/, ['admin','lead'], (req, res, m, body, user) => {
+  const c = db.prepare("SELECT * FROM contracts WHERE id=? AND status='upcoming'").get(+m[1]);
+  if(!c) return err(res, 404, 'Not a wind-up (it may already be confirmed or cancelled)');
+  const team = (db.prepare('SELECT team FROM visits WHERE contract_id=? LIMIT 1').get(c.id) || {}).team;
+  if(team && !canEditTeam(user, team)) return err(res, 403, 'Not your team');
+  const now = new Date().toISOString();
+  const removed = db.prepare('DELETE FROM visits WHERE contract_id=? AND completed=0').run(c.id).changes;
+  db.prepare("UPDATE contracts SET status='cancelled', cancelled_at=?, cancel_source='windup-cancelled' WHERE id=?").run(now, c.id);
+  const cl = db.prepare('SELECT * FROM clients WHERE id=?').get(c.client_id);
+  let archived = false;
+  const others = db.prepare("SELECT COUNT(*) n FROM contracts WHERE client_id=? AND id<>? AND status IN ('active','upcoming')").get(c.client_id, c.id).n;
+  if(cl && !others && !cl.archived_at){ archiveClient(cl, 'Wind-up cancelled — the client never started', user.email); archived = true; }
+  log(user.email, 'windup.cancel', { contractId: c.id, client: cl && cl.name, visitsRemoved: removed, archived, reason: String(body.reason || '').slice(0, 200) });
+  send(res, 200, { ok: true, visitsRemoved: removed, archived });
+});
+/* Keap's subscription arrived: confirm it onto the wind-up's contract. */
+route('POST', /^\/api\/pending-clients\/(\d+)\/confirm-windup$/, ['admin','lead'], (req, res, m, body, user) => {
+  const pc = db.prepare('SELECT * FROM pending_clients WHERE id=?').get(+m[1]);
+  if(!pc) return err(res, 404, 'not found');
+  if(pc.status !== 'pending') return err(res, 400, 'already handled');
+  const c = db.prepare("SELECT * FROM contracts WHERE id=? AND status='upcoming'").get(+body.contractId);
+  if(!c) return err(res, 404, 'That wind-up is no longer waiting (confirmed or cancelled already)');
+  const team = (db.prepare('SELECT team FROM visits WHERE contract_id=? LIMIT 1').get(c.id) || {}).team;
+  if(team && !canEditTeam(user, team)) return err(res, 403, 'Not your team');
+  const now = new Date().toISOString();
+  const start = /^\d{4}-\d{2}-\d{2}$/.test(pc.start_date || '') ? pc.start_date : c.start_date;
+  db.exec('BEGIN');
+  try{
+    db.prepare("UPDATE contracts SET status='active', source='keap', keap_subscription_id=?, price=?, start_date=?, confirmed_at=? WHERE id=?")
+      .run(pc.keap_subscription_id, pc.billing_amount ?? null, start, now, c.id);
+    const cl = db.prepare('SELECT * FROM clients WHERE id=?').get(c.client_id);
+    if(pc.keap_company_id){
+      if(!cl.keap_id) db.prepare('UPDATE clients SET keap_id=? WHERE id=?').run(String(pc.keap_company_id), cl.id);
+      if(!cl.company_id) db.prepare('UPDATE clients SET company_id=? WHERE id=?').run(String(pc.keap_company_id), cl.id);
+    }
+    // Billing start follows Keap's real start (it was only the planned date until now).
+    db.prepare('UPDATE clients SET billing_start=? WHERE id=? AND (billing_start IS NULL OR billing_start=? OR billing_start>?)').run(start, cl.id, c.start_date, start);
+    db.prepare("UPDATE pending_clients SET status='assigned', resolved_client_id=?, resolved_contract_id=? WHERE id=?").run(cl.id, c.id, pc.id);
+    db.exec('COMMIT');
+  }catch(e){ db.exec('ROLLBACK'); return err(res, 500, String(e && e.message || e)); }
+  log(user.email, 'windup.confirm', { pendingId: pc.id, contractId: c.id, clientId: c.client_id, keapSubscriptionId: pc.keap_subscription_id, plannedStart: c.start_date, keapStart: start, price: pc.billing_amount });
+  send(res, 200, { ok: true, clientId: c.client_id, contractId: c.id, start, plannedStart: c.start_date });
+});
 route('GET', /^\/api\/pending-clients$/, ['admin','lead'], (req, res, m, body, user) => {
   const includeIgnored = new URL(req.url, 'http://x').searchParams.get('includeIgnored') === '1';
   const rows = db.prepare(includeIgnored
     ? "SELECT * FROM pending_clients WHERE status IN ('pending','ignored') ORDER BY status='pending' DESC, created DESC"
     : "SELECT * FROM pending_clients WHERE status='pending' ORDER BY created DESC").all();
   send(res, 200, rows.map(r => ({ ...r,
+    windup_match: matchWindupForPending(r),
     hold_match: matchHoldForName(r.company_name || r.contact_name || ''),
     program_change_match: matchProgramChangeForPending(r) })));
 });
@@ -1997,6 +2147,9 @@ route('POST', /^\/api\/pending-clients\/(\d+)\/assign$/, ['admin','lead'], (req,
   if(!isCoachingOnly && (!first || !(n > 0))) return err(res, 400, 'program visit count and first due date required');
   if(!canEditTeam(user, team)) return err(res, 403, 'You can only assign to your own team');
   if(coachId && !getCoach(coachId)) return err(res, 400, 'unknown coach');
+  // A matching wind-up must be attached, not duplicated by a second contract + visit cycle.
+  const wm = !body.ignoreWindup && matchWindupForPending(pc);
+  if(wm) return err(res, 409, `WINDUP: This looks like the wind-up for ${wm.clientName} (planned start ${wm.start}). Use "Attach to wind-up" so the planned visits are kept.`);
   // Successor: this subscription replaces a cancelled contract for the same dealership.
   // Validated server-side rather than trusted from the form — it must be a cancelled
   // contract belonging to the client this assignment resolves to.
@@ -3591,6 +3744,12 @@ async function runNightlyMaintenance(actorEmail){
       if(integrity.length){ lines.push('', 'Data integrity — worth a cleanup pass:'); integrity.forEach(x => lines.push('  - ' + x)); }
     }catch(e){ lines.push('Data integrity check failed: ' + e.message); }
     try{ for(const l of tduDigestLines(summary.tdu)) lines.push(l); }catch(e){ lines.push('Top Dog sync summary failed: ' + e.message); }
+    try{
+      const today = new Date().toISOString().slice(0,10);
+      const wu = windupRows(); const late = wu.filter(w => w.start_date && w.start_date < today);
+      if(wu.length){ lines.push('', `Wind-ups: ${wu.length} client(s) signed and waiting on Keap${late.length ? ` — ${late.length} past their planned start:` : ''}`);
+        late.slice(0, 20).forEach(w => lines.push(`  - ${w.client}: planned ${w.start_date}${w.coach ? ' · ' + w.coach : ''}`)); }
+    }catch(e){}
     if(overdue > 0 || stalePending > 0 || syncErrors > 0 || noticeOverdue.length > 0 || !summary.backup.ok) lines.push('', 'One or more of the above needs a look.');
     const admins = ADMIN_EMAILS();
     let digestSent = 0;
@@ -3683,11 +3842,13 @@ route('GET', /^\/api\/clients$/, ['admin','lead','sales','coach'], (req, res, m,
   const byClient = {};
   for(const c of activeContracts) (byClient[c.client_id] ||= []).push(c);
   const healthMap = computeHealthMap();
+  const upcomingStart = Object.fromEntries(db.prepare("SELECT client_id, MIN(start_date) s FROM contracts WHERE status='upcoming' AND archived_at IS NULL GROUP BY client_id").all().map(x => [x.client_id, x.s]));
   for(const r of rows){
     const cs = byClient[r.id] || [];
     r.programs = [...new Set(cs.map(c => c.program).filter(Boolean))].join(', ');
     r.revenue = cs.reduce((sum, c) => sum + (Number(c.price) || 0), 0);
     r.health = healthMap[r.id] || 'inactive';
+    if(r.health === 'upcoming') r.upcoming_start = (upcomingStart[r.id] || null);
   }
   send(res, 200, rows);
 });
@@ -3706,9 +3867,12 @@ function computeHealthMap(){
   const cs = db.prepare("SELECT client_id, program FROM contracts WHERE status='active'").all();
   const progs = {};
   for(const c of cs) (progs[c.client_id] ||= []).push(c.program);
+  const upcoming = new Set(db.prepare("SELECT DISTINCT client_id FROM contracts WHERE status='upcoming' AND archived_at IS NULL").all().map(r => r.client_id));
   const out = {};
   for(const r of db.prepare('SELECT id, status, assigned_coach_id, notice_given_date FROM clients WHERE deleted_at IS NULL').all()){
     if(r.status !== 'active' || r.notice_given_date){ out[r.id] = 'inactive'; continue; }
+    // Wind-up: signed, starting soon, no live contract yet — not judged on visits or calls.
+    if(!progs[r.id] && upcoming.has(r.id)){ out[r.id] = 'upcoming'; continue; }
     const p = progs[r.id] || [];
     if(p.length && p.every(x => x === 'Coaching Only')){ out[r.id] = r.assigned_coach_id ? 'on_track' : 'behind'; continue; }
     const stale = (!mLastDone[r.id] || mLastDone[r.id] < cut60) && !mScheduled[r.id];
@@ -4074,6 +4238,16 @@ function clientHealth(cl, contracts, visits, assignedCoach){
       reasons: ['No active contracts — history is preserved below.'], warnings: [] };
   }
   const activeCs = contracts.filter(c => c.status === 'active');
+  const upcomingCs = contracts.filter(c => c.status === 'upcoming' && !c.archived_at);
+  if(!activeCs.length && upcomingCs.length){
+    const start = upcomingCs.map(c => c.start_date).filter(Boolean).sort()[0];
+    const w = [];
+    if(!assignedCoach) w.push('No coach assigned yet — assign one so they can plan the visits.');
+    return { level:'upcoming', label: start && start < today ? 'Wind-up — start date passed, waiting on Keap' : 'Starting soon — wind-up',
+      reasons: [`Planned start ${start || '—'}. Visits can be scheduled now so the coach can plan ahead.`,
+        "Revenue, coaching calls and health checks start once Keap's contract is confirmed (Unassigned Clients → Attach to wind-up)."],
+      warnings: w };
+  }
   const coachingOnly = activeCs.length > 0 && activeCs.every(c => c.program === 'Coaching Only');
   if(!assignedCoach) warnings.push('No coach assigned — nobody owns this relationship.');
   if(!cl.keap_id) warnings.push('No Keap company linked — billing can\'t be reconciled automatically.');

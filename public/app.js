@@ -254,7 +254,7 @@ async function api(method, url, body){
       : r.status>=500 ? 'Something went wrong on the server — try again in a moment'
       : 'That didn\'t work — check the form and try again');
     const err = new Error(msg); err.body = j; err.status = r.status;
-    if(!(r.status===409 && j.code==='out_of_order')) toast(msg); // out-of-order is handled by the caller
+    if(!(r.status===409 && (j.code==='out_of_order' || /^WINDUP: /.test(msg)))) toast(msg); // out-of-order and wind-up matches are handled by the caller
     throw err;
   }
   return j;
@@ -662,19 +662,20 @@ function render(){
   if(r==='admin') views.admin='Admin';
   views.faq='FAQ';
   const CAL_VIEWS = ['board','global','allteams','formercoaches','mysched'];
-  if(!views[st.view] && !CAL_VIEWS.includes(st.view) && st.view!=='clientprofile' && st.view!=='coachprofile' && !(st.view==='pending'&&hasPending)){
+  if(!views[st.view] && !CAL_VIEWS.includes(st.view) && st.view!=='clientprofile' && st.view!=='coachprofile' && !((st.view==='pending'||st.view==='windups')&&hasPending)){
     // First landing: leads live on the Schedule Board day-to-day, not the capacity dashboard
     st.view = r==='lead' ? 'board' : Object.keys(views)[0];
   }
   const pendingN = D.pendingClientCount||0;
   const navHtml = Object.entries(views).map(([k,v])=>{
     if(k==='clients' && hasPending){
-      const open = st.view==='clients'||st.view==='clientprofile'||st.view==='pending';
+      const open = st.view==='clients'||st.view==='clientprofile'||st.view==='pending'||st.view==='windups';
       return `<div class="navdrop${open?' open':''}">
         <button class="${open?'active':''}" onclick="toggleNavDrop(event)">Clients ▾</button>
         <div class="navdrop-menu">
           <a onclick="closeNavDrop();go('clients')">Active Clients</a>
           <a onclick="closeNavDrop();go('pending')">Unassigned Clients${pendingN?` (${pendingN})`:''}</a>
+          <a onclick="closeNavDrop();go('windups')">Starting Soon (wind-ups)${D.windupCount?` (${D.windupCount})`:''}</a>
         </div>
       </div>`;
     }
@@ -705,6 +706,7 @@ function render(){
   if(st.view==='formercoaches') m.innerHTML=board();
   if(st.view==='inventory') m.innerHTML=inventory();
   if(st.view==='pending'){ m.innerHTML=pendingView(); loadPending(); }
+  if(st.view==='windups'){ m.innerHTML=windupsView(); loadWindups(); }
   if(st.view==='clients'){ m.innerHTML=clientsView(); loadClients(); }
   if(st.view==='clientprofile'){ m.innerHTML='<div class="panel">Loading…</div>'; loadClientProfile(st.clientId); }
   if(st.view==='coachprofile'){ m.innerHTML='<div class="panel">Loading…</div>'; loadCoachProfile(st.coachId); }
@@ -2286,6 +2288,97 @@ function guessProgram(cycle, freq){
   if(c==='YEAR') return 'Bi-Annual';
   return 'Quarterly';
 }
+/* ---------- Starting Soon (wind-ups) ----------
+ * The mirror of wind-down: a client who has signed and starts soon, before Keap's nightly
+ * sweep can see an active subscription. Set up here with a planned start, program and
+ * team / coach; the visits are created so the coach can plan ahead. No revenue, calls owed
+ * or health until Keap's subscription arrives and is attached in Unassigned Clients. */
+function windupsView(){
+  return `<div class="panel"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><h2 style="margin:0;flex:1">Starting soon — wind-ups</h2>
+    <button class="btn primary" onclick="windupDlg()">+ New wind-up</button></div>
+    <p class="small" style="margin:8px 0 12px">Clients who have signed and start in the next couple of months, before Keap shows their contract. Set one up to assign a team and coach and create the visit cycle, so the coach can plan their calendar now. <b>No revenue, coaching calls or health checks count until the client starts</b> — when Keap's subscription arrives it appears in Unassigned Clients as <i>Matches wind-up</i>; one click attaches it and keeps every planned visit.</p>
+    <div id="windupsOut">Loading…</div></div>`;
+}
+async function loadWindups(){
+  const el = $('#windupsOut'); if(!el) return;
+  let rows;
+  try{ rows = await api('GET', '/api/windups'); }catch(e){ el.innerHTML = `<p class="small">Could not load: ${esc(e.message||e)}</p>`; return; }
+  st.windups = rows;
+  if(!rows.length){ el.innerHTML = `<p class="small">No wind-ups right now. Use <b>+ New wind-up</b> when a client signs ahead of their start date.</p>`; return; }
+  el.innerHTML = `<div style="overflow-x:auto"><table><tr><th>Client</th><th>Program</th><th>Team · coach</th><th>Visits planned</th><th>Planned start</th><th>Keap</th><th></th></tr>` +
+    rows.map(w => `<tr>
+      <td><b>${clientLink(w.client, w.client_id)}</b><div class="small" style="color:var(--muted)">set up ${w.windup_at ? fmt(w.windup_at.slice(0,10)) : ''}${w.windup_by ? ' by ' + esc(w.windup_by.split('@')[0]) : ''}</div></td>
+      <td>${esc(w.program)}</td>
+      <td class="small">${w.team ? 'Team ' + esc(w.team) : '—'}${w.coach ? ' · ' + esc(w.coach) : ' · <span style="color:var(--warn)">no coach yet</span>'}</td>
+      <td class="small">${w.visit_count ? `${w.placed} of ${w.visit_count} on a calendar${w.first_due ? `<div style="color:var(--muted)">first due ${fmt(w.first_due)}</div>` : ''}` : 'Coaching Only'}</td>
+      <td>${fmt(w.start_date)} <div class="small" style="color:${w.overdue ? 'var(--bad)' : 'var(--muted)'}">${w.overdue ? `${-w.days_to_start} day(s) ago — waiting on Keap` : w.days_to_start === 0 ? 'today' : `in ${w.days_to_start} day(s)`}</div></td>
+      <td class="small">${w.keap_waiting ? `<span class="pill p-done">arrived</span> <button class="btn tiny primary" onclick="go('pending')">Attach →</button>` : '<span style="color:var(--muted)">not yet</span>'}</td>
+      <td style="white-space:nowrap"><button class="btn tiny" onclick="windupEditDlg(${w.contract_id})">Edit</button> <button class="btn tiny danger" onclick="windupCancel(${w.contract_id})">Cancel</button></td></tr>`).join('') + `</table></div>`;
+}
+function windupDlg(){
+  const t = myTeams()[0];
+  openDlg(`<h3>New wind-up</h3>
+    <p class="small" style="color:var(--muted);margin-top:-4px">A signed client starting soon. Their visits go on the inventory for planning; revenue and calls start when Keap's contract is attached.</p>
+    <label>Client name <span class="small" style="font-weight:400;text-transform:none;letter-spacing:0">— as it will appear in Keap, so the match is automatic</span></label><input id="wuClient">
+    <label>Program</label><select id="wuProg" onchange="wuProgChange()">${progOpts('Quarterly')}</select>
+    <label>Planned start (first billing)</label><input id="wuStart" type="date" value="${addDaysClient(TODAY, 30)}" oninput="wuStartChange()">
+    <div id="wuVisitFields">
+      <label>Number of visits</label><input id="wuN" type="number" value="${CYCLE_LEN['Quarterly']}">
+      <label>First visit due</label><input id="wuFirst" type="date" value="${addDaysClient(TODAY, 30)}" oninput="this.dataset.touched=1">
+      <p class="small" style="color:var(--muted);margin-top:2px">Defaults to the start date. Move it if this client's first visit comes later.</p>
+    </div>
+    <label>Team</label><select id="wuTeam" onchange="wuTeamChange()">${teamOpts(t)}</select>
+    <label>Coach <span class="small" style="font-weight:400;text-transform:none;letter-spacing:0">— who will plan and run the visits</span></label><select id="wuCoach">${coachOptsFor(t, '— decide later —')}</select>
+    <label>Keap company ID <span class="small" style="font-weight:400;text-transform:none;letter-spacing:0">— optional, makes the Keap match exact</span></label><input id="wuKeap" placeholder="e.g. 12345">
+    <div class="dlgrow"><button class="btn" onclick="closeDlg()">Cancel</button><button class="btn primary" onclick="saveWindup()">Create wind-up</button></div>`);
+}
+function wuProgChange(){ const p = $('#wuProg').value; $('#wuVisitFields').style.display = p === 'Coaching Only' ? 'none' : ''; if(CYCLE_LEN[p]) $('#wuN').value = CYCLE_LEN[p]; }
+function wuStartChange(){ const v = $('#wuStart').value; if(v && $('#wuFirst') && (!$('#wuFirst').dataset.touched)) $('#wuFirst').value = v; }
+function wuTeamChange(){ const sel = $('#wuCoach'); if(sel) sel.innerHTML = coachOptsFor($('#wuTeam').value, '— decide later —', sel.value); }
+async function saveWindup(){
+  const body = { client: $('#wuClient').value.trim(), program: $('#wuProg').value, start: $('#wuStart').value, n: +(($('#wuN')||{}).value || 0),
+    first: ($('#wuFirst')||{}).value, team: $('#wuTeam').value, coachId: $('#wuCoach').value || undefined, keap_company_id: $('#wuKeap').value.trim() || undefined };
+  if(!body.client){ uiAlert('Client name required'); return; }
+  if(!body.start){ uiAlert('Planned start date required'); return; }
+  if(body.start > addDaysClient(TODAY, 90) && !(await uiConfirm(`That start is more than 90 days out (${fmt(body.start)}). Create the wind-up anyway?`, 'Create'))) return;
+  try{ const r = await api('POST', '/api/windups', body); closeDlg(); await refresh(); toast(`${body.client} set up — ${r.visits} visit(s) ready to plan`); }
+  catch(e){ uiAlert(e.message || 'Could not create'); }
+}
+function windupEditDlg(contractId){
+  const w = (st.windups||[]).find(x => x.contract_id === contractId); if(!w) return;
+  openDlg(`<h3>Wind-up — ${esc(w.client)}</h3>
+    <label>Planned start</label><input id="wueStart" type="date" value="${w.start_date||''}">
+    <p class="small" style="color:var(--muted);margin-top:2px">Changing the start doesn't move the visits. To change the program or visit dates, use the client's profile.</p>
+    <label>Coach</label><select id="wueCoach">${coachOptsFor(w.team, '— decide later —', w.assigned_coach_id)}</select>
+    <div class="dlgrow"><button class="btn" onclick="closeDlg()">Cancel</button><button class="btn primary" onclick="saveWindupEdit(${contractId})">Save</button></div>`);
+}
+async function saveWindupEdit(contractId){
+  try{ await api('PATCH', '/api/windups/' + contractId, { start: $('#wueStart').value, coachId: $('#wueCoach').value || null }); closeDlg(); toast('Saved'); await refresh(); }
+  catch(e){ uiAlert(e.message || 'Could not save'); }
+}
+async function windupCancel(contractId){
+  const w = (st.windups||[]).find(x => x.contract_id === contractId); if(!w) return;
+  if(!(await uiConfirm(`Cancel the wind-up for ${w.client}? Their ${w.visit_count} planned visit(s)${w.placed ? `, including ${w.placed} already on a calendar,` : ''} are removed${w.placed ? ' and those weeks open up again' : ''}. A client that only existed for this wind-up is archived.`, 'Cancel wind-up'))) return;
+  try{ const r = await api('POST', '/api/windups/' + contractId + '/cancel', {}); toast(`Wind-up cancelled — ${r.visitsRemoved} visit(s) removed${r.archived ? ', client archived' : ''}`); await refresh(); }
+  catch(e){ uiAlert(e.message || 'Could not cancel'); }
+}
+function confirmWindupDlg(pendingId, contractId){
+  const r = (st.pendingList||[]).find(x => x.id === pendingId); if(!r || !r.windup_match) return;
+  const wm = r.windup_match;
+  const moved = r.start_date && wm.start && r.start_date !== wm.start;
+  openDlg(`<h3>Attach to wind-up — ${esc(wm.clientName)}</h3>
+    <table class="small" style="margin:6px 0 10px"><tr><th></th><th>Wind-up</th><th>Keap</th></tr>
+      <tr><td>Name</td><td>${esc(wm.clientName)}</td><td>${esc(r.company_name||'—')}</td></tr>
+      <tr><td>Start</td><td>${fmt(wm.start)}</td><td>${r.start_date ? fmt(r.start_date) : '—'}${moved ? ' <b style="color:var(--warn)">different</b>' : ''}</td></tr>
+      <tr><td>Program</td><td>${esc(wm.program)}</td><td>${esc(r.billing_cycle||'—')} ×${r.billing_frequency||1}</td></tr>
+      <tr><td>Price</td><td>—</td><td>${r.billing_amount ? '$' + r.billing_amount : '—'}</td></tr></table>
+    <p class="small">The contract becomes <b>active</b>: revenue counts from Keap's start date${r.start_date ? ` (${fmt(r.start_date)})` : ''}, coaching calls and health checks begin, and it's linked to Keap for nightly sync. All ${wm.visits} planned visit(s) stay exactly where they are${moved ? ' — check whether any need to move for the new start date' : ''}.</p>
+    <div class="dlgrow"><button class="btn" onclick="closeDlg()">Cancel</button><button class="btn primary" onclick="saveConfirmWindup(${pendingId}, ${contractId})">Attach</button></div>`);
+}
+async function saveConfirmWindup(pendingId, contractId){
+  try{ const r = await api('POST', `/api/pending-clients/${pendingId}/confirm-windup`, { contractId }); closeDlg(); await refresh(); if($('#pendingOut')) await loadPending(); toast('Attached — the client is now active'); }
+  catch(e){ uiAlert(e.message || 'Could not attach'); }
+}
 function pendingView(){
   const n = D.pendingClientCount || 0;
   return `<div class="panel"><h2>Unassigned clients</h2>
@@ -2318,6 +2411,12 @@ async function loadPending(){
           Assigning it as the replacement keeps that history, carries the booked week(s) into the new cycle${pcm.archived?', and brings the client back out of the archive':''}.
           <button class="btn tiny primary" style="margin-left:8px" onclick="assignPendingDlg(${r.id}, null, ${pcm.contractId})">Program change</button>
         </td></tr>` : '';
+        const wm = r.windup_match;
+        const wmRow = (wm && r.status !== 'ignored') ? `<tr><td colspan="6" style="background:#e9f0fb;border-left:4px solid #1d4f91;padding:8px 12px">
+          <b>Matches wind-up: ${esc(wm.clientName)}</b> — ${esc(wm.program)}${wm.visits ? `, ${wm.visits} visit(s) planned (${wm.placed} on a calendar)` : ''}${wm.coach ? ` with ${esc(wm.coach)}` : ''}${wm.team ? ` · Team ${esc(wm.team)}` : ''}, planned start ${fmt(wm.start)}.
+          Confirming makes that contract active with Keap's price${r.start_date ? ` and start date (${fmt(r.start_date)})` : ''}; every planned visit and booked week stays.
+          <button class="btn tiny primary" style="margin-left:8px" onclick="confirmWindupDlg(${r.id}, ${wm.contractId})">Attach to wind-up</button>
+        </td></tr>` : '';
         const hm = r.hold_match;
         const matchRow = hm ? `<tr><td colspan="6" style="background:#fdf6e3;border-left:4px solid var(--gold);padding:8px 12px">
           <b>Looks like your soft-pencil hold:</b> "${esc(hm.name)}" with ${esc(hm.coachName)}${hm.team?` (Team ${esc(hm.team)})`:''} —
@@ -2333,7 +2432,7 @@ async function loadPending(){
           ? `<button class="btn tiny primary" title="Put it back in the queue" onclick="unignorePending(${r.id})">Un-ignore</button>`
           : `<button class="btn tiny primary" onclick="assignPendingDlg(${r.id})">Assign</button>
         <button class="btn tiny" onclick="ignorePending(${r.id})">Ignore</button>`}
-        ${D.user.role==='admin'?`<button class="btn tiny" onclick="debugPendingClient(${r.id})">Debug</button>`:''}</td></tr>` + pcmRow + matchRow;
+        ${D.user.role==='admin'?`<button class="btn tiny" onclick="debugPendingClient(${r.id})">Debug</button>`:''}</td></tr>` + wmRow + pcmRow + matchRow;
       }).join('') + `</table></div>`
       : `<p class="small">Nothing waiting — you're all caught up.</p>`;
   }catch(e){ $('#pendingOut').innerHTML = `<p class="small">Could not load.</p>`; }
@@ -2409,7 +2508,12 @@ async function saveAssignPending(id){
     const coachId = $('#pCoach').value;
     if(!coachId){ uiAlert('Pick a coach'); return; }
     const coach = D.coaches.find(c=>c.id===coachId);
-    await api('POST',`/api/pending-clients/${id}/assign`,{client, program, n:0, first:null, team:coach.team, coachId, succeedsContractId: st._pendingSucceeds || undefined});
+    try{ await api('POST',`/api/pending-clients/${id}/assign`,{client, program, n:0, first:null, team:coach.team, coachId, succeedsContractId: st._pendingSucceeds || undefined}); }
+    catch(e){
+      if(!/^WINDUP: /.test(e.message||'')) return uiAlert(e.message || 'Could not assign');
+      if(!(await uiConfirm(e.message.slice(8) + '\n\nOnly continue if it is a different dealership — this creates a separate client and contract.', 'Assign separately'))) return;
+      await api('POST',`/api/pending-clients/${id}/assign`,{client, program, n:0, first:null, team:coach.team, coachId, succeedsContractId: st._pendingSucceeds || undefined, ignoreWindup: true});
+    }
     const extra = await finishPendingHold();
     closeDlg(); await refresh(); toast(client+' added — Coaching Only, assigned to '+coach.name+extra);
     return;
@@ -2417,7 +2521,13 @@ async function saveAssignPending(id){
   const n=+$('#pN').value, first=$('#pFirst').value, team=$('#pTeam').value;
   if(!first||!(n>0)||!team){uiAlert('Program visit count, first due date and team are required');return;}
   const coachId = (($('#pVisitCoach')||{}).value) || undefined;
-  const res = await api('POST',`/api/pending-clients/${id}/assign`,{client,program,n,first,team, coachId, succeedsContractId: st._pendingSucceeds || undefined});
+  let res;
+  try{ res = await api('POST',`/api/pending-clients/${id}/assign`,{client,program,n,first,team, coachId, succeedsContractId: st._pendingSucceeds || undefined}); }
+  catch(e){
+    if(!/^WINDUP: /.test(e.message||'')) return uiAlert(e.message || 'Could not assign');
+    if(!(await uiConfirm(e.message.slice(8) + '\n\nOnly continue if it is a different dealership — this creates a separate client and contract.', 'Assign separately'))) return;
+    res = await api('POST',`/api/pending-clients/${id}/assign`,{client,program,n,first,team, coachId, succeedsContractId: st._pendingSucceeds || undefined, ignoreWindup: true});
+  }
   const extra = await finishPendingHold();
   const coachTxt = coachId ? ` · assigned to ${esc((D.coaches.find(c=>c.id===coachId)||{}).name||'coach')}` : '';
   const sx = res && res.succession
@@ -2527,6 +2637,7 @@ const healthPill = h =>
   h==='at_risk' ? '<span class="pill p-over">At risk</span>'
   : h==='behind' ? '<span class="pill p-due">Behind</span>'
   : h==='on_track' ? '<span class="pill p-done">On track</span>'
+  : h==='upcoming' ? '<span class="pill" style="background:#e9f0fb;color:#1d4f91">Starting soon</span>'
   : '<span class="pill p-fut">—</span>';
 function paidThrough(c){
   if(c.paid_through_date) return c.paid_through_date;
@@ -3156,6 +3267,7 @@ const HEALTH_STYLE = {
   behind:   { bg:'#fdeecd', border:'var(--warn)', ink:'#8a5b06' },
   at_risk:  { bg:'#fbe3e3', border:'var(--bad)', ink:'#a12626' },
   inactive: { bg:'#f0f0f1', border:'#9a9aa2', ink:'#55555c' },
+  upcoming: { bg:'#e9f0fb', border:'#1d4f91', ink:'#1d4f91' },
 };
 function healthBanner(h){
   if(!h) return '';
@@ -3327,7 +3439,7 @@ function clientProfileView(data, notes){
       <button class="btn tiny" onclick="go('clients')">← All clients</button>
       <span style="flex:1"></span>
       ${canEdit() && client.notice_given_date && client.status!=='cancelled' && !client.archived_at ? `<button class="btn tiny" onclick="clearClientNotice(${client.id})">Undo wind-down</button>` : ''}
-      ${canEdit() && !client.notice_given_date && !client.archived_at && client.status==='active' ? `<button class="btn tiny" title="Cancelled but still paying out their notice: off the calendar now, revenue counted until they're paid up" onclick="windDownDlg(${client.id},'${esc(client.name).replace(/'/g,"\\'")}')">Cancel — wind down</button>` : ''}
+      ${canEdit() && !client.notice_given_date && !client.archived_at && client.status==='active' && contracts.some(c=>c.status==='active') ? `<button class="btn tiny" title="Cancelled but still paying out their notice: off the calendar now, revenue counted until they're paid up" onclick="windDownDlg(${client.id},'${esc(client.name).replace(/'/g,"\\'")}')">Cancel — wind down</button>` : ''}
       ${canEdit() && !client.archived_at ? `<button class="btn tiny" title="Move to the archive: history kept, open visits removed, hidden from working lists" onclick="archiveClientDlg(${client.id},'${esc(client.name).replace(/'/g,"\\'")}')">Archive client</button>` : ''}
       ${canEdit() && client.archived_at ? `<button class="btn tiny primary" onclick="reactivateClient(${client.id},'${esc(client.name).replace(/'/g,"\\'")}')">Reactivate</button>` : ''}
       ${D.user.role==='admin' ? `<button class="btn tiny danger" onclick="deleteClientDlg(${client.id},'${esc(client.name).replace(/'/g,"\\'")}')">Delete client</button>` : ''}
@@ -3343,7 +3455,9 @@ function clientProfileView(data, notes){
     <div class="cards" style="margin-top:12px">
       <div class="card"><div class="k">${visitProgress.completed}/${visitProgress.total}</div><div class="l">Visits completed — ${visitProgress.year}</div></div>
       <div class="card"><div class="k">${contracts.filter(c=>c.status==='active'&&!c.archived_at).length}</div><div class="l">Active contracts</div></div>
-      <div class="card"><div class="k">${fmt(client.billing_start)}</div><div class="l">First paid</div></div>
+      ${!contracts.some(c=>c.status==='active') && contracts.some(c=>c.status==='upcoming'&&!c.archived_at)
+        ? `<div class="card"><div class="k">${fmt(contracts.filter(c=>c.status==='upcoming'&&!c.archived_at).map(c=>c.start_date).sort()[0])}</div><div class="l">Planned start (wind-up)</div></div>`
+        : `<div class="card"><div class="k">${fmt(client.billing_start)}</div><div class="l">First paid</div></div>`}
     </div>
     <div class="bar" style="margin-top:10px;max-width:400px"><div style="width:${pct}%;background:var(--primary)"></div><div style="width:${100-pct}%;background:var(--open)"></div></div>
   </div>`;
@@ -3368,7 +3482,7 @@ function clientProfileView(data, notes){
   html += `<table style="margin-top:10px"><tr><th>Program</th><th>Cadence (visits)</th><th>Started</th><th class="num">Price</th><th>Status</th><th>Source</th><th>Keap link</th>${D.user.role==='admin'?'<th></th>':''}</tr>` +
     liveContracts.map(c=>`<tr><td>${esc(c.program||'—')}${contractLineage(c, contracts)}${D.user.role==='admin'?` <button class="btn tiny" title="Change program / cadence (with schedule follow-through)" onclick="programChangeDlg(${c.id},'${esc(c.program||'').replace(/'/g,"\\'")}',${c.visits})">✎</button>`:''}${contractStoresHtml(c)}</td><td class="num">${c.visits}</td><td class="mono">${fmt(c.start_date)}</td>
       <td class="num">${c.price?'$'+c.price:'—'}</td>
-      <td>${c.status==='active'?'<span class="pill p-done">active</span>':c.status==='cancelled'?'<span class="pill p-over">cancelled</span>':'<span class="pill">completed</span>'}</td>
+      <td>${c.status==='active'?'<span class="pill p-done">active</span>':c.status==='upcoming'?`<span class="pill" style="background:#e9f0fb;color:#1d4f91" title="Wind-up: signed, waiting on Keap — no revenue yet">upcoming · starts ${fmt(c.start_date)}</span>`:c.status==='cancelled'?'<span class="pill p-over">cancelled</span>':'<span class="pill">completed</span>'}</td>
       <td class="small">${esc(c.source||'—')}</td>
       <td class="small">${c.keap_subscription_id?`<span class="mono">${esc(c.keap_subscription_id)}</span>`:'<span style="color:var(--muted)">not linked</span>'}
         ${D.user.role==='admin' ? `<div style="margin-top:4px;white-space:nowrap">${c.keap_subscription_id?`<button class="btn tiny" onclick="contractKeapResync(${c.id})">Resync</button> `:''}<button class="btn tiny" onclick="contractKeapRelinkDlg(${c.id},'${esc(c.keap_subscription_id||'').replace(/'/g,"\\'")}')">${c.keap_subscription_id?'Change link':'Link to Keap'}</button></div>` : ''}

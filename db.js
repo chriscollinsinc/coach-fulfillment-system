@@ -2285,4 +2285,35 @@ if(!getMeta('guides')){
     roles: [], created: new Date().toISOString(), by: 'seed' }]));
 }
 
+/* 2026-12-01 Wind-up: a signed client starting within ~60 days whose Keap subscription
+ * isn't live yet. Their contract is created with status 'upcoming' so the coach / team can
+ * plan visits ahead of time, while every revenue, coaching-call and health query (which all
+ * look for status='active') ignores it until Keap's contract is confirmed onto it.
+ * SQLite can't alter a CHECK in place, so the contracts table is rebuilt once, keeping every
+ * column, row, index and the id sequence. */
+(function widenContractStatusCheck(){
+  const row = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='contracts'").get();
+  const OLD = "CHECK(status IN ('active','completed','cancelled'))";
+  if(!row || !row.sql.includes(OLD)) return;
+  const idx = db.prepare("SELECT sql FROM sqlite_master WHERE type='index' AND tbl_name='contracts' AND sql IS NOT NULL").all().map(r => r.sql);
+  const seqRow = (() => { try{ return db.prepare("SELECT seq FROM sqlite_sequence WHERE name='contracts'").get(); }catch(e){ return null; } })();
+  const newSql = row.sql.replace(OLD, "CHECK(status IN ('active','completed','cancelled','upcoming'))")
+    .replace(/CREATE TABLE (IF NOT EXISTS )?"?contracts"?/, 'CREATE TABLE contracts__new');
+  db.exec('PRAGMA foreign_keys=OFF');
+  db.exec('BEGIN');
+  try{
+    db.exec(newSql);
+    db.exec('INSERT INTO contracts__new SELECT * FROM contracts');
+    db.exec('DROP TABLE contracts');
+    db.exec('ALTER TABLE contracts__new RENAME TO contracts');
+    for(const sql of idx) db.exec(sql);
+    if(seqRow && seqRow.seq) db.prepare("UPDATE sqlite_sequence SET seq=MAX(seq, ?) WHERE name='contracts'").run(seqRow.seq);
+    db.exec('COMMIT');
+  }catch(e){ db.exec('ROLLBACK'); throw e; }
+  console.log("✅ contracts: status now allows 'upcoming' (wind-up)");
+})();
+ensureColumn('contracts', 'windup_by', 'TEXT');   // who set up the wind-up
+ensureColumn('contracts', 'windup_at', 'TEXT');   // when
+ensureColumn('contracts', 'confirmed_at', 'TEXT'); // when Keap's contract was confirmed onto it
+
 module.exports = { db, hashPw, checkPw, getMeta, setMeta, log, resolveClient, normName, findClientByKeapId, createPasswordReset, consumePasswordReset, snapshotClientMonth, ensureCurrentMonthSnapshot, clientOwnerForMonth, teamNames, teamRow, teamLedBy, setTeamLead, mirrorTeamsMeta, leadIssues, DB_PATH, parseCycleLabel, getLastVisitForContract, getIncompleteVisitsByContract, findExistingVisit, validateCycleSequence, getNextCycleNumber, findOrCreateVisit };
