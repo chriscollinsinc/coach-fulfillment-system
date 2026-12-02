@@ -1812,9 +1812,20 @@ function matchHoldForName(name){
  * When Keap's subscription arrives it shows in Unassigned Clients as "Matches wind-up", and
  * one click confirms it ONTO the upcoming contract — same contract, same visits and booked
  * weeks — which becomes active with Keap's price and start date. */
+/* Keap-linked wind-ups whose start date has arrived become active (revenue, calls and
+   health begin). Hand-made wind-ups with no Keap link wait to be attached instead. */
+function activateStartedWindups(actor){
+  const today = new Date().toISOString().slice(0,10);
+  const due = db.prepare("SELECT c.id, c.client_id, c.start_date, cl.name FROM contracts c JOIN clients cl ON cl.id=c.client_id WHERE c.status='upcoming' AND COALESCE(c.keap_subscription_id,'')<>'' AND substr(c.start_date,1,10) <= ?").all(today);
+  for(const c of due){
+    db.prepare("UPDATE contracts SET status='active', confirmed_at=COALESCE(confirmed_at, ?) WHERE id=?").run(new Date().toISOString(), c.id);
+    log(actor || 'system', 'windup.started', { contractId: c.id, client: c.name, start: c.start_date });
+  }
+  return { started: due.map(c => c.name) };
+}
 function windupRows(){
   return db.prepare(`SELECT c.id AS contract_id, c.client_id, cl.name AS client, cl.keap_id, cl.company_id, cl.assigned_coach_id, co.name AS coach, co.team AS coach_team,
-      c.program, c.visits, c.start_date, c.windup_by, c.windup_at, c.stores,
+      c.program, c.visits, c.start_date, c.windup_by, c.windup_at, c.stores, c.keap_subscription_id, c.price, c.source,
       (SELECT COUNT(*) FROM visits v WHERE v.contract_id=c.id) AS visit_count,
       (SELECT COUNT(*) FROM visits v WHERE v.contract_id=c.id AND v.cal_week IS NOT NULL) AS placed,
       (SELECT MIN(v.due) FROM visits v WHERE v.contract_id=c.id) AS first_due,
@@ -1823,7 +1834,7 @@ function windupRows(){
     WHERE c.status='upcoming' AND c.archived_at IS NULL AND cl.deleted_at IS NULL ORDER BY c.start_date, cl.name`).all();
 }
 function matchWindupForPending(pc){
-  const rows = windupRows(); if(!rows.length) return null;
+  const rows = windupRows().filter(w => !w.keap_subscription_id); if(!rows.length) return null;
   let hit = null;
   if(pc.keap_company_id) hit = rows.find(w => String(w.keap_id || '') === String(pc.keap_company_id) || String(w.company_id || '') === String(pc.keap_company_id));
   const name = pc.company_name || pc.contact_name || '';
@@ -1894,7 +1905,8 @@ route('PATCH', /^\/api\/windups\/(\d+)$/, ['admin','lead'], (req, res, m, body, 
   if(!c) return err(res, 404, 'Not a wind-up (it may already be confirmed or cancelled)');
   const team = (db.prepare('SELECT team FROM visits WHERE contract_id=? LIMIT 1').get(c.id) || {}).team;
   if(team && !canEditTeam(user, team)) return err(res, 403, 'Not your team');
-  if(body.start !== undefined){
+  if(body.start !== undefined && c.keap_subscription_id && body.start !== c.start_date) return err(res, 400, 'The start date comes from Keap — change it there');
+  if(body.start !== undefined && !c.keap_subscription_id){
     if(!/^\d{4}-\d{2}-\d{2}$/.test(body.start || '')) return err(res, 400, 'bad date');
     db.prepare('UPDATE contracts SET start_date=? WHERE id=?').run(body.start, c.id);
   }
@@ -1911,6 +1923,7 @@ route('PATCH', /^\/api\/windups\/(\d+)$/, ['admin','lead'], (req, res, m, body, 
 route('POST', /^\/api\/windups\/(\d+)\/cancel$/, ['admin','lead'], (req, res, m, body, user) => {
   const c = db.prepare("SELECT * FROM contracts WHERE id=? AND status='upcoming'").get(+m[1]);
   if(!c) return err(res, 404, 'Not a wind-up (it may already be confirmed or cancelled)');
+  if(c.keap_subscription_id) return err(res, 400, "This client comes from Keap — cancel the subscription in Keap and the nightly sync removes it here");
   const team = (db.prepare('SELECT team FROM visits WHERE contract_id=? LIMIT 1').get(c.id) || {}).team;
   if(team && !canEditTeam(user, team)) return err(res, 403, 'Not your team');
   const now = new Date().toISOString();
@@ -2154,11 +2167,17 @@ route('POST', /^\/api\/pending-clients\/(\d+)\/assign$/, ['admin','lead'], (req,
   // Validated server-side rather than trusted from the form — it must be a cancelled
   // contract belonging to the client this assignment resolves to.
   const succeedsId = body.succeedsContractId ? +body.succeedsContractId : null;
+  // Keap start date in the future = wind-up: the contract is created 'upcoming' so the coach
+  // can plan visits now, while revenue / calls / health ignore it until that date (the
+  // nightly run makes it active on the day). The date on the Keap contract is what counts.
+  const keapStart = String(pc.start_date || '').slice(0,10);
+  const upcoming = /^\d{4}-\d{2}-\d{2}$/.test(keapStart) && keapStart > new Date().toISOString().slice(0,10);
   const { clientId, contractId, ids } = createContractAndVisits({
     clientName: client, program, n: isCoachingOnly ? 0 : n, first: first || null, team, source: 'keap',
     keapSubscriptionId: pc.keap_subscription_id, price: pc.billing_amount, keapCompanyId: pc.keap_company_id, company_id: pc.keap_company_id,
-    actorEmail: user.email,
+    actorEmail: user.email, status: upcoming ? 'upcoming' : 'active', startDate: upcoming ? keapStart : undefined,
   });
+  if(upcoming) db.prepare('UPDATE contracts SET windup_by=?, windup_at=? WHERE id=?').run(user.email, new Date().toISOString(), contractId);
   let succession = null;
   if(succeedsId){
     const prev = db.prepare("SELECT * FROM contracts WHERE id=? AND client_id=? AND status='cancelled'").get(succeedsId, clientId);
@@ -2170,8 +2189,8 @@ route('POST', /^\/api\/pending-clients\/(\d+)\/assign$/, ['admin','lead'], (req,
   if(coachId) db.prepare('UPDATE clients SET assigned_coach_id=? WHERE id=?').run(coachId, clientId);
   db.prepare("UPDATE pending_clients SET status='assigned', resolved_client_id=?, resolved_contract_id=? WHERE id=?")
     .run(clientId, contractId, pc.id);
-  log(user.email, 'pendingclient.assign', { pendingId: pc.id, client, team, contractId, coachId, succeedsContractId: succeedsId || undefined });
-  send(res, 200, { ok: true, clientId, contractId, ids, succession });
+  log(user.email, 'pendingclient.assign', { pendingId: pc.id, client, team, contractId, coachId, succeedsContractId: succeedsId || undefined, upcoming: upcoming ? keapStart : undefined });
+  send(res, 200, { ok: true, clientId, contractId, ids, succession, upcoming: upcoming ? keapStart : null });
 });
 /* Put an ignored subscription back in the queue. Ignore is otherwise permanent by
  * design (the row blocks the webhook and the backfill from resurfacing it), which is
@@ -3638,6 +3657,10 @@ async function runNightlyMaintenance(actorEmail){
   const summary = { startedAt: new Date().toISOString() };
   try{ summary.sync = await keapSyncAllLinkedContracts(actorEmail); }
   catch(e){ summary.sync = { error: String(e && e.message || e) }; }
+  try{ summary.backfill = await runKeapBackfill(actorEmail); }
+  catch(e){ summary.backfill = { ok:false, error: String(e && e.message || e) }; }
+  try{ summary.started = activateStartedWindups(actorEmail); }
+  catch(e){ summary.started = { error: String(e && e.message || e) }; }
   // Detect-only (never rewrites a program or schedule) — flags contracts whose Keap
   // subscription now implies a different cadence than the stored program, for a human
   // to review + re-anchor via "Regenerate schedule". Runs right after the sync so it
@@ -3746,8 +3769,11 @@ async function runNightlyMaintenance(actorEmail){
     try{ for(const l of tduDigestLines(summary.tdu)) lines.push(l); }catch(e){ lines.push('Top Dog sync summary failed: ' + e.message); }
     try{
       const today = new Date().toISOString().slice(0,10);
-      const wu = windupRows(); const late = wu.filter(w => w.start_date && w.start_date < today);
-      if(wu.length){ lines.push('', `Wind-ups: ${wu.length} client(s) signed and waiting on Keap${late.length ? ` — ${late.length} past their planned start:` : ''}`);
+      const bf = summary.backfill;
+      if(bf) lines.push('', bf.ok ? `Keap scan: ${bf.checked} subscription(s) checked — ${bf.queued.length} new in Unassigned Clients${bf.queued.length ? ': ' + bf.queued.map(q => (q.companyName || q.contactName || q.subId) + (q.startDate && String(q.startDate).slice(0,10) > today ? ` (starts ${String(q.startDate).slice(0,10)})` : '')).join(', ') : ''}${bf.errors && bf.errors.length ? ` · ${bf.errors.length} error(s)` : ''}` : `Keap scan FAILED — ${bf.error}`);
+      if(summary.started && summary.started.started && summary.started.started.length) lines.push(`Started today (wind-up → active): ${summary.started.started.join(', ')}`);
+      const wu = windupRows(); const late = wu.filter(w => !w.keap_subscription_id && w.start_date && w.start_date < today);
+      if(wu.length){ lines.push('', `Starting soon: ${wu.length} client(s) assigned ahead of their start date${late.length ? ` — ${late.length} hand-made wind-up(s) past their planned start, still not in Keap:` : ''}`);
         late.slice(0, 20).forEach(w => lines.push(`  - ${w.client}: planned ${w.start_date}${w.coach ? ' · ' + w.coach : ''}`)); }
     }catch(e){}
     if(overdue > 0 || stalePending > 0 || syncErrors > 0 || noticeOverdue.length > 0 || !summary.backup.ok) lines.push('', 'One or more of the above needs a look.');
@@ -4243,9 +4269,13 @@ function clientHealth(cl, contracts, visits, assignedCoach){
     const start = upcomingCs.map(c => c.start_date).filter(Boolean).sort()[0];
     const w = [];
     if(!assignedCoach) w.push('No coach assigned yet — assign one so they can plan the visits.');
-    return { level:'upcoming', label: start && start < today ? 'Wind-up — start date passed, waiting on Keap' : 'Starting soon — wind-up',
-      reasons: [`Planned start ${start || '—'}. Visits can be scheduled now so the coach can plan ahead.`,
-        "Revenue, coaching calls and health checks start once Keap's contract is confirmed (Unassigned Clients → Attach to wind-up)."],
+    const linked = upcomingCs.some(c => c.keap_subscription_id);
+    return { level:'upcoming', label: !linked && start && start < today ? 'Wind-up — start date passed, waiting on Keap' : 'Starting soon',
+      reasons: linked
+        ? [`Starts ${start || '—'} (the start date on the Keap contract). Visits can be scheduled now so the coach can plan ahead.`,
+           'Revenue, coaching calls and health checks begin automatically on the start date.']
+        : [`Planned start ${start || '—'}. Visits can be scheduled now so the coach can plan ahead.`,
+           "Revenue, coaching calls and health checks start once Keap's contract is attached (Unassigned Clients → Attach to wind-up)."],
       warnings: w };
   }
   const coachingOnly = activeCs.length > 0 && activeCs.every(c => c.program === 'Coaching Only');
@@ -5297,11 +5327,15 @@ async function keapListAllSubscriptions(){
   }
   return { ok:true, subs: all, hitCap };
 }
-route('POST', /^\/api\/admin\/keap-backfill-subscriptions$/, ['admin'], async (req, res, m, body, user) => {
-  if(!KEAP_TOKEN) return err(res, 400, 'KEAP_TOKEN is not configured on this server.');
+/* Pull every Keap subscription and queue any active Signature Coaching one the app isn't
+   tracking yet — including ones start-dated in the future (signed ahead of time). Runs
+   nightly (2026-12-01) so new clients never depend on a webhook arriving, and on demand
+   from Admin. */
+async function runKeapBackfill(actor){
+  if(!KEAP_TOKEN) return { ok:false, error:'KEAP_TOKEN is not configured on this server.' };
   const listing = await keapListAllSubscriptions();
-  if(!listing.ok) return err(res, 502, listing.error);
-  const summary = { checked: listing.subs.length, queued: [], alreadyTracked: 0, previouslyIgnored: 0, notCoachingProduct: 0, cancelled: 0, errors: [], hitPageCap: !!listing.hitCap };
+  if(!listing.ok) return { ok:false, error: listing.error };
+  const summary = { ok:true, checked: listing.subs.length, queued: [], alreadyTracked: 0, previouslyIgnored: 0, notCoachingProduct: 0, cancelled: 0, errors: [], hitPageCap: !!listing.hitCap };
   for(const s of listing.subs){
     try{
       const r = await queueSubscriptionAsPending(s, { force: false });
@@ -5315,7 +5349,12 @@ route('POST', /^\/api\/admin\/keap-backfill-subscriptions$/, ['admin'], async (r
     }catch(e){ summary.errors.push(`sub ${s.id}: ${String(e && e.message || e)}`); }
     await new Promise(r => setTimeout(r, 100)); // stay well under Keap's rate limit — contact lookups add up across a full sweep
   }
-  log(user.email, 'keap.backfill_subscriptions', { checked: summary.checked, queuedCount: summary.queued.length, alreadyTracked: summary.alreadyTracked, notCoachingProduct: summary.notCoachingProduct, cancelled: summary.cancelled, errorCount: summary.errors.length });
+  log(actor, 'keap.backfill_subscriptions', { checked: summary.checked, queuedCount: summary.queued.length, alreadyTracked: summary.alreadyTracked, notCoachingProduct: summary.notCoachingProduct, cancelled: summary.cancelled, errorCount: summary.errors.length });
+  return summary;
+}
+route('POST', /^\/api\/admin\/keap-backfill-subscriptions$/, ['admin'], async (req, res, m, body, user) => {
+  const summary = await runKeapBackfill(user.email);
+  if(!summary.ok) return err(res, /not configured/.test(summary.error) ? 400 : 502, summary.error);
   send(res, 200, summary);
 });
 
@@ -5354,7 +5393,10 @@ async function onSubscriptionChange(subId, eventKey, opts = {}){
       db.prepare('UPDATE contracts SET keap_billing_seen_at=NULL WHERE id=?').run(contract.id);
     }
   }
-  const newStatus = stillActive ? 'active' : 'cancelled';
+  // Active in Keap but not started yet (future start date) stays 'upcoming' — a wind-up.
+  const subStart = String(s.start_date || contract.start_date || '').slice(0,10);
+  const notStarted = /^\d{4}-\d{2}-\d{2}$/.test(subStart) && subStart > new Date().toISOString().slice(0,10);
+  const newStatus = !stillActive ? 'cancelled' : notStarted ? 'upcoming' : 'active';
   if(!closedByArchive && contract.status !== newStatus){
     db.prepare('UPDATE contracts SET status=?, cancelled_at=? WHERE id=?')
       .run(newStatus, newStatus === 'cancelled' ? new Date().toISOString() : null, contract.id);
@@ -5379,7 +5421,8 @@ async function onSubscriptionChange(subId, eventKey, opts = {}){
   // Roll client status up from all their contracts.
   const client = db.prepare('SELECT * FROM clients WHERE id=?').get(contract.client_id);
   if(client){
-    const anyActive = db.prepare("SELECT COUNT(*) c FROM contracts WHERE client_id=? AND status='active'").get(client.id).c > 0;
+    // A client whose only live contract is still upcoming (starting soon) is active too.
+    const anyActive = db.prepare("SELECT COUNT(*) c FROM contracts WHERE client_id=? AND status IN ('active','upcoming')").get(client.id).c > 0;
     const newClientStatus = anyActive ? 'active' : 'cancelled';
     if(client.status !== newClientStatus){
       db.prepare('UPDATE clients SET status=? WHERE id=?').run(newClientStatus, client.id);

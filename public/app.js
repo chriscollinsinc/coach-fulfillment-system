@@ -675,7 +675,7 @@ function render(){
         <div class="navdrop-menu">
           <a onclick="closeNavDrop();go('clients')">Active Clients</a>
           <a onclick="closeNavDrop();go('pending')">Unassigned Clients${pendingN?` (${pendingN})`:''}</a>
-          <a onclick="closeNavDrop();go('windups')">Starting Soon (wind-ups)${D.windupCount?` (${D.windupCount})`:''}</a>
+          <a onclick="closeNavDrop();go('windups')">Starting Soon${D.windupCount?` (${D.windupCount})`:''}</a>
         </div>
       </div>`;
     }
@@ -2294,9 +2294,8 @@ function guessProgram(cycle, freq){
  * team / coach; the visits are created so the coach can plan ahead. No revenue, calls owed
  * or health until Keap's subscription arrives and is attached in Unassigned Clients. */
 function windupsView(){
-  return `<div class="panel"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><h2 style="margin:0;flex:1">Starting soon — wind-ups</h2>
-    <button class="btn primary" onclick="windupDlg()">+ New wind-up</button></div>
-    <p class="small" style="margin:8px 0 12px">Clients who have signed and start in the next couple of months, before Keap shows their contract. Set one up to assign a team and coach and create the visit cycle, so the coach can plan their calendar now. <b>No revenue, coaching calls or health checks count until the client starts</b> — when Keap's subscription arrives it appears in Unassigned Clients as <i>Matches wind-up</i>; one click attaches it and keeps every planned visit.</p>
+  return `<div class="panel"><h2 style="margin:0">Starting soon</h2>
+    <p class="small" style="margin:8px 0 12px">Clients whose Keap subscription starts in the future. Each night the app scans Keap for active Signature Coaching subscriptions, including ones start-dated ahead; they land in <a onclick="go('pending')">Unassigned Clients</a>, and assigning one with a future start date puts it here. The coach and team can plan visits now; <b>revenue, coaching calls and health checks begin automatically on the Keap start date</b>.</p>
     <div id="windupsOut">Loading…</div></div>`;
 }
 async function loadWindups(){
@@ -2304,16 +2303,17 @@ async function loadWindups(){
   let rows;
   try{ rows = await api('GET', '/api/windups'); }catch(e){ el.innerHTML = `<p class="small">Could not load: ${esc(e.message||e)}</p>`; return; }
   st.windups = rows;
-  if(!rows.length){ el.innerHTML = `<p class="small">No wind-ups right now. Use <b>+ New wind-up</b> when a client signs ahead of their start date.</p>`; return; }
-  el.innerHTML = `<div style="overflow-x:auto"><table><tr><th>Client</th><th>Program</th><th>Team · coach</th><th>Visits planned</th><th>Planned start</th><th>Keap</th><th></th></tr>` +
+  if(!rows.length){ el.innerHTML = `<p class="small">No upcoming starts. Future-dated Keap subscriptions show up in Unassigned Clients first — assign them there.</p>`; return; }
+  el.innerHTML = `<div style="overflow-x:auto"><table><tr><th>Client</th><th>Program</th><th>Team · coach</th><th>Visits planned</th><th>Starts</th><th>Keap</th><th></th></tr>` +
     rows.map(w => `<tr>
       <td><b>${clientLink(w.client, w.client_id)}</b><div class="small" style="color:var(--muted)">set up ${w.windup_at ? fmt(w.windup_at.slice(0,10)) : ''}${w.windup_by ? ' by ' + esc(w.windup_by.split('@')[0]) : ''}</div></td>
       <td>${esc(w.program)}</td>
       <td class="small">${w.team ? 'Team ' + esc(w.team) : '—'}${w.coach ? ' · ' + esc(w.coach) : ' · <span style="color:var(--warn)">no coach yet</span>'}</td>
       <td class="small">${w.visit_count ? `${w.placed} of ${w.visit_count} on a calendar${w.first_due ? `<div style="color:var(--muted)">first due ${fmt(w.first_due)}</div>` : ''}` : 'Coaching Only'}</td>
-      <td>${fmt(w.start_date)} <div class="small" style="color:${w.overdue ? 'var(--bad)' : 'var(--muted)'}">${w.overdue ? `${-w.days_to_start} day(s) ago — waiting on Keap` : w.days_to_start === 0 ? 'today' : `in ${w.days_to_start} day(s)`}</div></td>
-      <td class="small">${w.keap_waiting ? `<span class="pill p-done">arrived</span> <button class="btn tiny primary" onclick="go('pending')">Attach →</button>` : '<span style="color:var(--muted)">not yet</span>'}</td>
-      <td style="white-space:nowrap"><button class="btn tiny" onclick="windupEditDlg(${w.contract_id})">Edit</button> <button class="btn tiny danger" onclick="windupCancel(${w.contract_id})">Cancel</button></td></tr>`).join('') + `</table></div>`;
+      <td>${fmt(w.start_date)} <div class="small" style="color:${w.overdue && !w.keap_subscription_id ? 'var(--bad)' : 'var(--muted)'}">${w.overdue ? (w.keap_subscription_id ? 'starting — becomes active tonight' : `${-w.days_to_start} day(s) ago — waiting on Keap`) : w.days_to_start === 0 ? 'today' : `in ${w.days_to_start} day(s)`}</div></td>
+      <td class="small">${w.keap_subscription_id ? `<span class="pill p-done">linked</span>${w.price ? ` <span class="mono">$${Number(w.price).toLocaleString()}</span>` : ''}`
+        : w.keap_waiting ? `<span class="pill p-done">arrived</span> <button class="btn tiny primary" onclick="go('pending')">Attach →</button>` : '<span style="color:var(--warn)">added by hand — not in Keap yet</span>'}</td>
+      <td style="white-space:nowrap"><button class="btn tiny" onclick="windupEditDlg(${w.contract_id})">${w.keap_subscription_id ? 'Coach' : 'Edit'}</button>${w.keap_subscription_id ? '' : ` <button class="btn tiny danger" onclick="windupCancel(${w.contract_id})">Cancel</button>`}</td></tr>`).join('') + `</table></div>`;
 }
 function windupDlg(){
   const t = myTeams()[0];
@@ -2347,8 +2347,9 @@ async function saveWindup(){
 function windupEditDlg(contractId){
   const w = (st.windups||[]).find(x => x.contract_id === contractId); if(!w) return;
   openDlg(`<h3>Wind-up — ${esc(w.client)}</h3>
-    <label>Planned start</label><input id="wueStart" type="date" value="${w.start_date||''}">
-    <p class="small" style="color:var(--muted);margin-top:2px">Changing the start doesn't move the visits. To change the program or visit dates, use the client's profile.</p>
+    ${w.keap_subscription_id ? `<p class="small">Starts <b>${fmt(w.start_date)}</b> — the start date comes from the Keap contract; change it in Keap and the nightly sync follows.</p><input type="hidden" id="wueStart" value="${w.start_date||''}">`
+      : `<label>Planned start</label><input id="wueStart" type="date" value="${w.start_date||''}">
+    <p class="small" style="color:var(--muted);margin-top:2px">Changing the start doesn't move the visits. To change the program or visit dates, use the client's profile.</p>`}
     <label>Coach</label><select id="wueCoach">${coachOptsFor(w.team, '— decide later —', w.assigned_coach_id)}</select>
     <div class="dlgrow"><button class="btn" onclick="closeDlg()">Cancel</button><button class="btn primary" onclick="saveWindupEdit(${contractId})">Save</button></div>`);
 }
@@ -2464,6 +2465,7 @@ function assignPendingDlg(id, holdId, succeedsContractId){
       ${pcm.archived ? 'The client comes back out of the archive.' : ''}
     </div>` : ''}
     ${hm ? `<p class="small" style="background:#fdf6e3;padding:6px 10px;border-left:4px solid var(--gold)">Pre-filled from your hold "${esc(hm.name)}" — creating this contract will release the ${hm.weeks.length} reserved week(s) on ${esc(hm.coachName)}'s calendar so you can place the real visits there.</p>` : ''}
+    ${r.start_date && String(r.start_date).slice(0,10) > TODAY ? `<p class="small" style="background:#e9f0fb;padding:8px 10px;border-left:4px solid #1d4f91">Starts <b>${fmt(String(r.start_date).slice(0,10))}</b> in Keap — this client is set up as <b>Starting soon</b>: the coach and visits are created now so they can be planned, and revenue, coaching calls and health checks begin automatically on the start date.</p>` : ''}
     <label>Client name</label><input id="pClient" value="${esc(r.company_name||r.contact_name||'')}">
     <label>Program</label><select id="pProg" onchange="onPendingProgramChange()">${PROGRAMS.map(p=>`<option ${p===guessed?'selected':''}>${p}</option>`).join('')}</select>
     <div id="pVisitFields">
@@ -2534,7 +2536,7 @@ async function saveAssignPending(id){
     ? ` — replaced the previous contract${res.succession.carried.length?`, ${res.succession.carried.length} booked week(s) carried over`:''}${res.succession.droppedPlaced?`, ${res.succession.droppedPlaced} booked week(s) had no slot in the shorter cycle and were cleared`:''}`
     : ' — contract created';
   st._pendingSucceeds = null;
-  closeDlg(); await refresh(); toast(client+' added'+sx+coachTxt+extra);
+  closeDlg(); await refresh(); toast(client+' added'+(res && res.upcoming ? ` — starting soon (${fmt(res.upcoming)}), no revenue until then` : sx)+coachTxt+extra);
 }
 async function ignorePending(id){
   const r = (st.pendingList||[]).find(x=>x.id===id);
