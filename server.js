@@ -1820,6 +1820,7 @@ function activateStartedWindups(actor){
   for(const c of due){
     db.prepare("UPDATE contracts SET status='active', confirmed_at=COALESCE(confirmed_at, ?) WHERE id=?").run(new Date().toISOString(), c.id);
     log(actor || 'system', 'windup.started', { contractId: c.id, client: c.name, start: c.start_date });
+    refreshClientStatus(c.client_id, actor, 'start date reached');
   }
   return { started: due.map(c => c.name) };
 }
@@ -1929,6 +1930,7 @@ route('POST', /^\/api\/windups\/(\d+)\/cancel$/, ['admin','lead'], (req, res, m,
   const now = new Date().toISOString();
   const removed = db.prepare('DELETE FROM visits WHERE contract_id=? AND completed=0').run(c.id).changes;
   db.prepare("UPDATE contracts SET status='cancelled', cancelled_at=?, cancel_source='windup-cancelled' WHERE id=?").run(now, c.id);
+  refreshClientStatus(c.client_id, user.email, 'wind-up cancelled');
   const cl = db.prepare('SELECT * FROM clients WHERE id=?').get(c.client_id);
   let archived = false;
   const others = db.prepare("SELECT COUNT(*) n FROM contracts WHERE client_id=? AND id<>? AND status IN ('active','upcoming')").get(c.client_id, c.id).n;
@@ -2427,6 +2429,7 @@ route('DELETE', /^\/api\/contracts\/(\d+)$/, ['admin'], (req, res, m, body, user
   const detached = db.prepare('UPDATE visits SET contract_id=NULL WHERE contract_id=? AND completed=1').run(contract.id).changes;
   const deletedVisits = db.prepare('DELETE FROM visits WHERE contract_id=? AND completed=0').run(contract.id).changes;
   db.prepare('DELETE FROM contracts WHERE id=?').run(contract.id);
+  refreshClientStatus(contract.client_id, user.email, 'contract deleted');
   log(user.email, 'contract.delete', { contractId: contract.id, client: client && client.name, program: contract.program, keapSubscriptionId: contract.keap_subscription_id || null, deletedVisits, detachedCompletedVisits: detached });
   send(res, 200, { ok: true, deletedVisits, detachedCompletedVisits: detached });
 });
@@ -2506,6 +2509,7 @@ route('POST', /^\/api\/contracts\/(\d+)\/unarchive$/, ['admin'], (req, res, m, b
   if(!contract) return err(res, 404, 'not found');
   if(!contract.archived_at) return err(res, 400, 'This contract is not archived.');
   db.prepare('UPDATE contracts SET archived_at=NULL, archived_reason=NULL WHERE id=?').run(contract.id);
+  refreshClientStatus(contract.client_id, user.email, 'contract unarchived');
   log(user.email, 'admin.contract_unarchive', { contractId: contract.id, client: db.prepare('SELECT name FROM clients WHERE id=?').get(contract.client_id)?.name });
   send(res, 200, { ok: true });
 });
@@ -3014,10 +3018,13 @@ function sweepRollingSchedule(opts = {}){
   // for 48 phantom future visits, incl. a 29-visit backfill for Mills (which also
   // had zero history, so it fell back to its 2025 start date). Excluding notice
   // clients is the same intent as the existing cancelled filter, one step earlier.
+  // c.archived_at IS NULL (2026-12-02): an archived contract (e.g. a sheet-import shell
+  // that was archived but left 'active') must never roll forward — that's how both
+  // Riverside stores got 12 team-less visits each on contracts nobody was billing.
   const contracts = db.prepare(`
     SELECT c.*, cl.name AS client_name FROM contracts c
     JOIN clients cl ON cl.id = c.client_id
-    WHERE c.status='active' AND cl.deleted_at IS NULL AND cl.status != 'cancelled'
+    WHERE c.status='active' AND c.archived_at IS NULL AND cl.deleted_at IS NULL AND cl.status != 'cancelled'
       AND cl.archived_at IS NULL AND cl.notice_given_date IS NULL
   `).all();
   let totalCreated = 0;
@@ -3064,6 +3071,8 @@ async function runNightlyMaintenance(actorEmail){
   catch(e){ summary.purge = { error: String(e && e.message || e) }; }
   try{ summary.holds = sweepProspectHolds(); }
   catch(e){ summary.holds = { error: String(e && e.message || e) }; }
+  try{ summary.statuses = reconcileClientStatuses('system.nightly'); }
+  catch(e){ summary.statuses = { error: String(e && e.message || e) }; }
   try{ summary.archive = archiveCancelledClients(); }
   catch(e){ summary.archive = { error: String(e && e.message || e) }; }
   try{ summary.outOfOrder = outOfOrderPlacements(); }
@@ -3156,6 +3165,8 @@ async function runNightlyMaintenance(actorEmail){
     try{ for(const l of tduDigestLines(summary.tdu)) lines.push(l); }catch(e){ lines.push('Top Dog sync summary failed: ' + e.message); }
     try{
       const today = new Date().toISOString().slice(0,10);
+      const stc = summary.statuses && summary.statuses.changed;
+      if(stc && stc.length) lines.push('', `Client status corrected (${stc.length}) — the stored status disagreed with their contracts:`, ...stc.slice(0, 25).map(c => `  - ${c.client}: ${c.from} → ${c.to}`));
       const bf = summary.backfill;
       if(bf) lines.push('', bf.ok ? `Keap scan: ${bf.checked} subscription(s) checked — ${bf.queued.length} new in Unassigned Clients${bf.queued.length ? ': ' + bf.queued.map(q => (q.companyName || q.contactName || q.subId) + (q.startDate && String(q.startDate).slice(0,10) > today ? ` (starts ${String(q.startDate).slice(0,10)})` : '')).join(', ') : ''}${bf.errors && bf.errors.length ? ` · ${bf.errors.length} error(s)` : ''}` : `Keap scan FAILED — ${bf.error}`);
       if(summary.started && summary.started.started && summary.started.started.length) lines.push(`Started today (wind-up → active): ${summary.started.started.join(', ')}`);
@@ -3846,6 +3857,40 @@ function windDownClient(cl, noticeDate, paidThrough, actor, optOut = true){
   const blocksRemoved = removeFutureSheetBlocks(cl.id, optOut ? null : pt);
   log(actor || 'system', 'client.wind_down', { clientId: cl.id, name: cl.name, noticeDate, paidThrough: pt, optedOut: !!optOut, visitsDeleted, visitsKept, blocksRemoved, unarchived });
   return { clientId: cl.id, name: cl.name, visitsDeleted, visitsKept, blocksRemoved, unarchived, paidThrough: pt, optedOut: !!optOut };
+}
+/* ---------- Client status: ONE rule, derived from contracts (2026-12-02) ----------
+ * A client is 'active' when at least one LIVE contract (not archived) is active or
+ * upcoming; otherwise, if they have any contracts at all, 'cancelled'. Clients with no
+ * contracts (legacy rows) are left as they are, and archived clients are handled by
+ * archive / reactivate. Every path that changes a contract calls this, and the nightly
+ * run re-checks every client, so the Active Clients list can't drift from the profile. */
+function derivedClientStatus(clientId){
+  const r = db.prepare(`SELECT COUNT(*) total,
+      SUM(CASE WHEN archived_at IS NULL AND status IN ('active','upcoming') THEN 1 ELSE 0 END) live
+    FROM contracts WHERE client_id=?`).get(clientId);
+  if(!r || !r.total) return null;
+  return r.live > 0 ? 'active' : 'cancelled';
+}
+function refreshClientStatus(clientId, actor, why){
+  const cl = db.prepare('SELECT id, name, status, archived_at, deleted_at FROM clients WHERE id=?').get(clientId);
+  if(!cl || cl.deleted_at || cl.archived_at) return null;
+  const want = derivedClientStatus(clientId);
+  if(!want) return null;
+  // Only the active / not-active line is enforced: a live contract makes the client active,
+  // and an 'active' client with no live contract becomes cancelled. 'inactive' and
+  // 'cancelled' are both "not active" and are left as they were.
+  if(want === 'active' ? cl.status === 'active' : cl.status !== 'active') return null;
+  db.prepare('UPDATE clients SET status=? WHERE id=?').run(want, cl.id);
+  log(actor || 'system', 'client.status', { clientId: cl.id, name: cl.name, from: cl.status, status: want, why: why || 'derived from contracts' });
+  return { clientId: cl.id, client: cl.name, from: cl.status, to: want };
+}
+function reconcileClientStatuses(actor){
+  const changed = [];
+  for(const c of db.prepare('SELECT id FROM clients WHERE deleted_at IS NULL AND archived_at IS NULL').all()){
+    const r = refreshClientStatus(c.id, actor, 'nightly check: stored status disagreed with the contracts');
+    if(r) changed.push(r);
+  }
+  return { changed };
 }
 function reactivateClient(cl, actor, opts = {}){
   db.prepare("UPDATE clients SET archived_at=NULL, archive_reason=NULL, archived_by=NULL, status='active' WHERE id=?").run(cl.id);
@@ -4821,13 +4866,9 @@ async function onSubscriptionChange(subId, eventKey, opts = {}){
   // Roll client status up from all their contracts.
   const client = db.prepare('SELECT * FROM clients WHERE id=?').get(contract.client_id);
   if(client){
-    // A client whose only live contract is still upcoming (starting soon) is active too.
-    const anyActive = db.prepare("SELECT COUNT(*) c FROM contracts WHERE client_id=? AND status IN ('active','upcoming')").get(client.id).c > 0;
-    const newClientStatus = anyActive ? 'active' : 'cancelled';
-    if(client.status !== newClientStatus){
-      db.prepare('UPDATE clients SET status=? WHERE id=?').run(newClientStatus, client.id);
-      log(source, 'client.status', { clientId: client.id, name: client.name, status: newClientStatus });
-    }
+    // Live contracts only (archived ones never count) — same rule as everywhere else.
+    const anyActive = derivedClientStatus(client.id) === 'active';
+    refreshClientStatus(client.id, source, 'Keap sync');
     // Deliberately NOT archived here (2026-09-15): a cadence change cancels the old
     // subscription and uploads a new one the same day, so at this instant a downgrade
     // and a churn look identical. Archiving is left to the nightly job, which by then
@@ -5100,6 +5141,10 @@ function migrateCastleStores(){
 migrateCastleStores();
 
 try{ importLidStatsSeed(); }catch(e){ console.error('LID stats import error:', e.message); }
+// Correct any client whose stored status disagrees with their contracts right away on boot
+// (the nightly run does the same), so the Active Clients list is right after a deploy.
+try{ const r = reconcileClientStatuses('system.boot'); if(r.changed.length) console.log(`Client status corrected on boot: ${r.changed.map(c => `${c.client} ${c.from}→${c.to}`).join(', ')}`); }
+catch(e){ console.error('[client status reconcile]', e.message); }
 server.listen(PORT, () => console.log(`Coach Fulfillment System running → http://localhost:${PORT}`));
 
 // Re-check daily (in addition to the check db.js already runs at startup) so a new

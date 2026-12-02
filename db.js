@@ -2318,6 +2318,14 @@ if(!getMeta('guides')){
   }catch(e){ db.exec('ROLLBACK'); throw e; }
   console.log("✅ contracts: status now allows 'upcoming' (wind-up)");
 })();
+/* 2026-12-02: an archived contract is never live. Some sheet-import shells were archived
+   but left status='active', so anything counting active contracts (client status, the
+   rolling schedule) still saw them — both Riverside stores stayed "active" with 24 bogus
+   visits after their real Keap contracts cancelled. Self-heals on every boot. */
+(function archivedContractsAreNotActive(){
+  const r = db.prepare("UPDATE contracts SET status='cancelled', cancelled_at=COALESCE(cancelled_at, archived_at), cancel_source=COALESCE(cancel_source, 'archived') WHERE archived_at IS NOT NULL AND status IN ('active','upcoming')").run();
+  if(r.changes) console.log(`contracts: ${r.changes} archived contract(s) were still marked active — now cancelled`);
+})();
 ensureColumn('contracts', 'windup_by', 'TEXT');   // who set up the wind-up
 ensureColumn('contracts', 'windup_at', 'TEXT');   // when
 ensureColumn('contracts', 'confirmed_at', 'TEXT'); // when Keap's contract was confirmed onto it
