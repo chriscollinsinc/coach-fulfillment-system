@@ -109,6 +109,7 @@ CREATE TABLE IF NOT EXISTS client_month_snapshots(
   UNIQUE(period, client_id));
 CREATE INDEX IF NOT EXISTS icms_period ON client_month_snapshots(period);
 `);
+ensureColumn('pending_clients', 'ignored_by', 'TEXT'); // who/what ignored it: a user email, 'keap-inactive' or 'auto-match'
 /* Who owned the client that month (2026-09-17). The snapshot is the app's existing
    answer to "what was true in month M", so it is also where month-level ownership
    belongs: the coach and team on the client at the START of the month. Handoffs are
@@ -1539,15 +1540,20 @@ function migrateCoachingAssignments(){
    and safe to re-run since it only ever touches rows still sitting at
    status='pending'. Matched-and-cleared rows are marked 'ignored' (not
    deleted) with resolved_client_id set, so there's a record of why. */
+/* 2026-12-01: only a client that is LIVE right now (not archived, with an active contract)
+   counts as "already handled". Before this, any name match — including a cancelled or
+   archived client — silently ignored the row, which swallowed program changes and
+   start-dated-ahead replacements (Rivard Buick GMC's Jan 2027 subscription). */
 function reconcilePendingClients(){
   const pending = db.prepare("SELECT * FROM pending_clients WHERE status='pending'").all();
   let cleared = 0;
   for(const p of pending){
     const nm = normName(p.company_name || p.contact_name || '');
     if(!nm) continue;
-    const existing = db.prepare('SELECT id FROM clients WHERE norm=?').get(nm);
+    const existing = db.prepare(`SELECT id FROM clients cl WHERE norm=? AND deleted_at IS NULL AND archived_at IS NULL AND status='active'
+      AND EXISTS(SELECT 1 FROM contracts c WHERE c.client_id=cl.id AND c.status IN ('active','upcoming') AND c.archived_at IS NULL)`).get(nm);
     if(!existing) continue;
-    db.prepare("UPDATE pending_clients SET status='ignored', resolved_client_id=? WHERE id=?").run(existing.id, p.id);
+    db.prepare("UPDATE pending_clients SET status='ignored', resolved_client_id=?, ignored_by='auto-match' WHERE id=?").run(existing.id, p.id);
     log('system', 'pendingclient.auto_cleared', { pendingId: p.id, company: p.company_name, matchedClientId: existing.id });
     cleared++;
   }

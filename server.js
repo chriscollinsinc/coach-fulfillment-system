@@ -2207,7 +2207,7 @@ route('POST', /^\/api\/pending-clients\/(\d+)\/unignore$/, ['admin','lead'], (re
 route('POST', /^\/api\/pending-clients\/(\d+)\/ignore$/, ['admin','lead'], (req, res, m, body, user) => {
   const pc = db.prepare('SELECT * FROM pending_clients WHERE id=?').get(+m[1]);
   if(!pc) return err(res, 404, 'not found');
-  db.prepare("UPDATE pending_clients SET status='ignored' WHERE id=?").run(pc.id);
+  db.prepare("UPDATE pending_clients SET status='ignored', ignored_by=? WHERE id=?").run(user.email, pc.id);
   log(user.email, 'pendingclient.ignore', { pendingId: pc.id, company: pc.company_name });
   send(res, 200, { ok: true });
 });
@@ -5093,6 +5093,16 @@ async function queueSubscriptionAsPending(s, opts = {}){
   // overrides this on purpose: a human explicitly asked to re-fetch and refresh it.
   // An ignored row blocks re-queueing on purpose, but say so distinctly — "nothing
   // happened" is the single most confusing outcome of a manual backfill.
+  // Ignored by the app (not a person) and active again in Keap: put it back in the queue.
+  if(already && !opts.force && already.status === 'ignored' && s.active){
+    const row = db.prepare('SELECT ignored_by, resolved_client_id FROM pending_clients WHERE id=?').get(already.id);
+    const live = row && row.resolved_client_id && db.prepare("SELECT 1 FROM contracts WHERE client_id=? AND status IN ('active','upcoming') AND archived_at IS NULL").get(row.resolved_client_id);
+    if(row && (row.ignored_by === 'keap-inactive' || (row.ignored_by === 'auto-match' && !live))){
+      db.prepare("UPDATE pending_clients SET status='pending', ignored_by=NULL WHERE id=?").run(already.id);
+      log('keap.backfill', 'pendingclient.requeued', { pendingId: already.id, subId, why: row.ignored_by });
+      return { subId, requeued: true, companyName: '', startDate: s.start_date || null, active: true };
+    }
+  }
   if(already && !opts.force) return { subId, skipped: true, reason: already.status === 'ignored' ? 'previously ignored' : 'already queued' };
 
   // Only real, currently-active Signature Coaching subscriptions belong in Unassigned
@@ -5376,8 +5386,15 @@ async function onSubscriptionChange(subId, eventKey, opts = {}){
 
   if(!contract){
     // Might be a subscription that's still in the pending queue (never assigned yet) — ignore/remove it if cancelled.
-    const pc = db.prepare('SELECT company_name FROM pending_clients WHERE keap_subscription_id=?').get(String(subId));
-    if(!stillActive) db.prepare("UPDATE pending_clients SET status='ignored' WHERE keap_subscription_id=?").run(String(subId));
+    const pc = db.prepare('SELECT id, company_name, status, ignored_by FROM pending_clients WHERE keap_subscription_id=?').get(String(subId));
+    if(pc && !stillActive && pc.status === 'pending'){
+      db.prepare("UPDATE pending_clients SET status='ignored', ignored_by='keap-inactive' WHERE id=?").run(pc.id);
+      log(source, 'pendingclient.auto_ignored', { pendingId: pc.id, company: pc.company_name, subId, why: 'Keap reports the subscription inactive' });
+    } else if(pc && stillActive && pc.status === 'ignored' && pc.ignored_by === 'keap-inactive'){
+      // Ignored only because Keap briefly showed it inactive — it's active again, so back in the queue.
+      db.prepare("UPDATE pending_clients SET status='pending', ignored_by=NULL WHERE id=?").run(pc.id);
+      log(source, 'pendingclient.requeued', { pendingId: pc.id, company: pc.company_name, subId, why: 'Keap reports it active again' });
+    }
     return { subId, found: false, companyName: pc && pc.company_name || '' };
   }
   let statusChanged = false, priceChanged = false, dateChanged = false;
