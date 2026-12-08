@@ -4829,6 +4829,45 @@ async function saveTeam(){
   try{ const r = await api('POST','/api/teams',{ name, lead_coach_id }); closeDlg(); if(r && r.warning) uiAlert(r.warning); await refresh(); }
   catch(e){ uiAlert(e.message || 'Could not add team'); }
 }
+/* Edit a login (Admin › Users) and a coach's profile (coach page). Restored 2026-12-08:
+   both were dropped by accident in the Oct 16 offboarding rewrite, so their Edit buttons
+   did nothing. The server routes (PATCH /api/users/:id, /api/coaches/:id) never changed. */
+function editUserDlg(id){
+  const u = (D.users||[]).find(x=>x.id===id); if(!u) return;
+  openDlg(`<h3>Edit user</h3>
+    <label>Name</label><input id="euName" value="${esc(u.name)}">
+    <label>Email</label><input id="euEmail" value="${esc(u.email)}" autocomplete="off">
+    <label>Role</label><select id="euRole">${['admin','lead','sales','coach'].map(r=>`<option ${u.role===r?'selected':''}>${r}</option>`).join('')}</select>
+    <label>Team</label><select id="euTeam">${teamOpts(u.team)}</select>
+    <label>Coach link <span class="small" style="font-weight:400;text-transform:none;letter-spacing:0">— for coach and lead logins; the coach's team is used</span></label>
+    <select id="euCoach"><option value="">—</option>${D.coaches.filter(c=>c.active || c.id===u.coach_id).map(c=>`<option value="${c.id}" ${u.coach_id===c.id?'selected':''}>${esc(c.name)} (${esc(c.team)})</option>`).join('')}</select>
+    <div class="dlgrow"><button class="btn" onclick="closeDlg()">Cancel</button>
+    <button class="btn primary" onclick="saveUserEdit(${u.id})">Save</button></div>`);
+}
+async function saveUserEdit(id){
+  const name = $('#euName').value.trim(); const email = $('#euEmail').value.trim();
+  if(!name || !email){ uiAlert('Name and email required'); return; }
+  try{ await api('PATCH','/api/users/'+id, { name, email, role: $('#euRole').value, team: $('#euTeam').value, coach_id: $('#euCoach').value || null }); }
+  catch(e){ return uiAlert(e.message || 'Could not save'); }
+  closeDlg(); await refresh(); toast('User updated');
+}
+function editCoachDlg(id){
+  const c = (st.coachProfileCoach && st.coachProfileCoach.id===id) ? st.coachProfileCoach : D.coaches.find(x=>x.id===id); if(!c) return;
+  openDlg(`<h3>Edit profile</h3>
+    <label>Name</label><input id="ecName" value="${esc(c.name)}">
+    <label>Team</label><select id="ecTeam">${teamOpts(c.team)}</select>
+    <label>Phone</label><input id="ecPhone" value="${esc(c.phone||'')}" placeholder="(555) 555-5555">
+    <label>Start date</label><input type="date" id="ecStart" value="${c.start_date||''}">
+    <div class="dlgrow"><button class="btn" onclick="closeDlg()">Cancel</button>
+    <button class="btn primary" onclick="saveCoachEdit('${id}')">Save</button></div>`);
+}
+async function saveCoachEdit(id){
+  const name = $('#ecName').value.trim(); if(!name){ uiAlert('Name required'); return; }
+  try{ await api('PATCH','/api/coaches/'+id, { name, team: $('#ecTeam').value, phone: $('#ecPhone').value.trim(), start_date: $('#ecStart').value || null }); }
+  catch(e){ return uiAlert(e.message || 'Could not save'); }
+  closeDlg(); await refresh(); toast('Profile updated');
+  if(st.view==='coachprofile') await loadCoachProfile(st.coachId);
+}
 function userDlg(){
   openDlg(`<h3>Add user</h3>
     <label>Name</label><input id="uName">
