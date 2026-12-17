@@ -2470,6 +2470,48 @@ function findDuplicateVisits(){
     ORDER BY v1.contract_id, v1.cycle
   `).all();
 }
+/* Two OPEN copies of the same visit: same contract, same cycle label, due within 45 days.
+   findDuplicateVisits() above only catches an open copy of an already-completed visit, so
+   this case (Planet Honda of Golden's double "2 of 2", Dec 2026) went unreported. */
+function findOpenDuplicateVisits(){
+  return db.prepare(`
+    SELECT v1.id AS keepId, v2.id AS dupId, v1.client, v1.client_id, v1.cycle, v1.due, v2.due AS dupDue
+    FROM visits v1
+    JOIN visits v2 ON v2.contract_id = v1.contract_id AND v2.cycle = v1.cycle AND v2.id > v1.id AND v2.completed = 0
+    WHERE v1.completed = 0 AND v1.contract_id IS NOT NULL AND v1.cycle LIKE '% of %'
+      AND ABS(julianday(v1.due) - julianday(v2.due)) <= 45
+    ORDER BY v1.client, v1.due`).all();
+}
+/* Open visits sitting on a contract that is no longer live (cancelled / completed /
+   archived) for a client who is still active — e.g. after a program change, or a Keap
+   cancellation, which deliberately never deletes visits on its own. */
+function findOpenVisitsOnDeadContracts(){
+  return db.prepare(`
+    SELECT cl.id AS client_id, cl.name AS client, c.id AS contract_id, c.program, c.status, COUNT(*) AS n
+    FROM visits v JOIN contracts c ON c.id = v.contract_id JOIN clients cl ON cl.id = v.client_id
+    WHERE v.completed = 0 AND cl.deleted_at IS NULL AND cl.archived_at IS NULL AND cl.status = 'active'
+      AND (c.status NOT IN ('active','upcoming') OR c.archived_at IS NOT NULL)
+    GROUP BY cl.id, c.id ORDER BY cl.name`).all();
+}
+/* A missing visit in a live contract's upcoming schedule: two consecutive visits (from
+   today on) more than 1.6× the program's interval apart — e.g. Cowboy Chevrolet's next
+   "1 of 4" sitting in Jan 2028 instead of Oct 2027. */
+function findScheduleGaps(){
+  const today = new Date().toISOString().slice(0,10);
+  const out = [];
+  const cs = db.prepare(`SELECT c.id, c.program, cl.name AS client, cl.id AS client_id FROM contracts c JOIN clients cl ON cl.id = c.client_id
+    WHERE c.status IN ('active','upcoming') AND c.archived_at IS NULL AND cl.deleted_at IS NULL AND cl.archived_at IS NULL AND cl.notice_given_date IS NULL`).all();
+  const q = db.prepare("SELECT due FROM visits WHERE contract_id=? AND due >= ? AND due IS NOT NULL ORDER BY due");
+  for(const c of cs){
+    const iv = INTERVAL[c.program]; if(!iv) continue;
+    const ds = q.all(c.id, today).map(r => r.due);
+    for(let i = 1; i < ds.length; i++){
+      const months = (new Date(ds[i]) - new Date(ds[i-1])) / (30.44 * 864e5);
+      if(months > iv * 1.6){ out.push({ client: c.client, client_id: c.client_id, contract_id: c.id, program: c.program, from: ds[i-1], to: ds[i] }); break; }
+    }
+  }
+  return out;
+}
 /* Open visits whose team label disagrees with the coach responsible for them.
    The coach is v.cal_coach when the visit is on a calendar, else the client's assigned
    coach; the visit's team should be THAT coach's current team. A mismatch means the label
@@ -3021,11 +3063,17 @@ function sweepRollingSchedule(opts = {}){
   // c.archived_at IS NULL (2026-12-02): an archived contract (e.g. a sheet-import shell
   // that was archived but left 'active') must never roll forward — that's how both
   // Riverside stores got 12 team-less visits each on contracts nobody was billing.
+  // NOT EXISTS successor (2026-12-17): a contract that has been REPLACED (program change)
+  // must not roll either. Keap cancels the old subscription a day or two after the new one
+  // arrives; in that gap Honda Superstore of Joliet and Lisle each got a year of Quarterly
+  // visits rebuilt on the old contract after switching to Coaching Only.
   const contracts = db.prepare(`
     SELECT c.*, cl.name AS client_name FROM contracts c
     JOIN clients cl ON cl.id = c.client_id
     WHERE c.status='active' AND c.archived_at IS NULL AND cl.deleted_at IS NULL AND cl.status != 'cancelled'
       AND cl.archived_at IS NULL AND cl.notice_given_date IS NULL
+      AND NOT EXISTS (SELECT 1 FROM contracts s WHERE s.succeeds_contract_id = c.id AND s.archived_at IS NULL
+                      AND s.status IN ('active','upcoming'))
   `).all();
   let totalCreated = 0;
   const perClient = [];
@@ -3156,6 +3204,12 @@ async function runNightlyMaintenance(actorEmail){
       const dupPhantoms = findDuplicateVisits().length;
       const integrity = [];
       if(dupPhantoms) integrity.push(`${dupPhantoms} phantom duplicate visit(s) — an open visit duplicating an already-completed cycle (delete the extra open visit from the client's profile)`);
+      const openDups = findOpenDuplicateVisits();
+      if(openDups.length) integrity.push(`${openDups.length} visit(s) exist twice (two open copies of the same cycle) — delete the extra from the client's profile: ` + openDups.slice(0, 10).map(d => `${d.client} ${d.cycle} due ${d.due}`).join('; '));
+      const onDead = findOpenVisitsOnDeadContracts();
+      if(onDead.length) integrity.push(`${onDead.reduce((t, r) => t + r.n, 0)} open visit(s) on cancelled or replaced contracts for active clients — nothing is owed on these: ` + onDead.slice(0, 10).map(r => `${r.client} (${r.n} on ${r.program}, ${r.status})`).join('; '));
+      const gaps = findScheduleGaps();
+      if(gaps.length) integrity.push(`${gaps.length} schedule gap(s) — a visit seems to be missing between two upcoming visits: ` + gaps.slice(0, 10).map(g => `${g.client} (${g.program}, ${g.from} → ${g.to})`).join('; '));
       if(noTeam) integrity.push(`${noTeam} open visit(s) with no team assigned`);
       if(orphanVisits) integrity.push(`${orphanVisits} open visit(s) not linked to any client record`);
       if(noPriceContracts) integrity.push(`${noPriceContracts} active contract(s) with no price (excluding intentional $0 revenue-owner setups, review these)`);
