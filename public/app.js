@@ -3101,20 +3101,45 @@ function tduYearHtml(team, t){
   const compareTo = mm => cmp === 'yoy' ? { key: ym(y-1, mm), src: prevMonths }
     : mm === 1 ? { key: ym(y-1, 12), src: prevMonths } : { key: ym(y, mm-1), src: byMonth };
   const GOOD = 'rgba(30,142,90,.26)', BAD = 'rgba(194,59,59,.26)';
+  /* Borders (coach request, 2026-12-22): red = worst month on this page for the metric, green =
+     best month on this page, gold = best month ever in Top Dog. Zeros are ignored (usually a month
+     the store never entered). Headcounts get no borders, same as the shading. */
+  const RING_BAD = '#c23b3b', RING_GOOD = '#1e8e5a', RING_EVER = '#d4a017';
+  const at = team.all_time && team.all_time.fields ? team.all_time : null;
+  const pageBest = {};
+  for(const f of fields){
+    const dir = tduDir(f.name); if(!dir) continue;
+    const vals = [];
+    for(let mm = 1; mm <= nCols; mm++){ const v = tduNum(find(byMonth[ym(y, mm)], f)); if(v !== null && v !== 0) vals.push(v); }
+    if(vals.length < 2) continue;
+    const hi = Math.max(...vals), lo = Math.min(...vals);
+    if(hi === lo) continue;
+    const a = at && (at.fields['id:' + f.id] || at.fields['name:' + f.name]);
+    const ever = a && a.n > vals.length ? (dir > 0 ? a.max : a.min) : null;
+    pageBest[f.id] = { best: dir > 0 ? hi : lo, worst: dir > 0 ? lo : hi, ever };
+  }
+  const ring = (f, v) => {
+    const pb = pageBest[f.id]; if(!pb || v === null || v === 0) return { css: '', tip: '' };
+    if(pb.ever !== null && v === pb.best && v === pb.ever) return { css: `box-shadow:inset 0 0 0 2px ${RING_EVER};`, tip: 'Best month ever in Top Dog' + (at.since ? ` (since ${tduMonthLabel(at.since)})` : '') };
+    if(v === pb.best) return { css: `box-shadow:inset 0 0 0 2px ${RING_GOOD};`, tip: `Best month of ${y}` };
+    if(v === pb.worst) return { css: `box-shadow:inset 0 0 0 2px ${RING_BAD};`, tip: `Worst month of ${y}` };
+    return { css: '', tip: '' };
+  };
   const cell = (mm, f) => {
     const k = ym(y, mm), d = find(byMonth[k], f);
     if(!d) return `<td class="mono" style="text-align:right;color:var(--muted)">—</td>`;
-    const txt = esc(tduFmtValue(d)), bold = k===latest ? 'font-weight:600;' : '';
-    const dir = tduDir(f.name), v = tduNum(d);
-    if(cmp === 'off' || !dir || v === null) return `<td class="mono" style="text-align:right;white-space:nowrap;${bold}">${txt}</td>`;
+    const dir = tduDir(f.name), v = tduNum(d), rg = ring(f, v);
+    const txt = esc(tduFmtValue(d)), bold = (k===latest ? 'font-weight:600;' : '') + rg.css;
+    const pre = rg.tip ? rg.tip + '. ' : '';
+    if(cmp === 'off' || !dir || v === null) return `<td class="mono" style="text-align:right;white-space:nowrap;${bold}"${pre ? ` title="${esc(pre.trim())}"` : ''}>${txt}</td>`;
     const c = compareTo(mm), pd = find(c.src[c.key], f), pv = tduNum(pd);
-    if(pv === null || pv === v) return `<td class="mono" style="text-align:right;white-space:nowrap;${bold}" title="${pv===v?'No change':'Nothing to compare'} vs ${esc(tduMonthLabel(c.key))}">${txt}</td>`;
+    if(pv === null || pv === v) return `<td class="mono" style="text-align:right;white-space:nowrap;${bold}" title="${esc(pre)}${pv===v?'No change':'Nothing to compare'} vs ${esc(tduMonthLabel(c.key))}">${txt}</td>`;
     const good = (v > pv) === (dir > 0);
     let diff = tduFmtValue({ ...d, value: Math.abs(v - pv) });
     if(/%$/.test(diff)) diff = diff.replace(/%$/, ' pts');
     const pct = pv !== 0 && !/ pts$/.test(diff) && !/rank/i.test(f.name) ? ` (${v>pv?'+':'−'}${Math.abs((v-pv)/pv*100).toFixed(1)}%)` : '';
     const tip = `${v>pv?'Up':'Down'} ${diff}${pct} vs ${tduMonthLabel(c.key)} (${tduFmtValue(pd)})`;
-    return `<td class="mono" style="text-align:right;white-space:nowrap;background:${good?GOOD:BAD};${bold}" title="${esc(tip)}">${txt}</td>`;
+    return `<td class="mono" style="text-align:right;white-space:nowrap;background:${good?GOOD:BAD};${bold}" title="${esc(pre + tip)}">${txt}</td>`;
   };
   const pending = y === thisYear && nCols === thisMonth - 1 && latestNo < nCols ? nCols : 0;
   h += `<div style="overflow-x:auto"><table style="font-size:12.5px;border-collapse:separate;border-spacing:0 2px"><tr><th style="position:sticky;left:0;background:var(--panel,#fff)">Metric</th>` +
@@ -3122,7 +3147,9 @@ function tduYearHtml(team, t){
     fields.map(f => `<tr><td style="position:sticky;left:0;background:var(--panel,#fff);white-space:nowrap">${esc(f.name)}${tduDir(f.name)<0?' <span class="small" style="color:var(--muted)">(lower is better)</span>':''}</td>${Array.from({length:nCols}, (_,i) => cell(i+1, f)).join('')}</tr>`).join('') +
     `</table></div>`;
   const legend = cmp === 'off' ? '' : `<span style="display:inline-block;width:10px;height:10px;background:${GOOD};border-radius:2px;vertical-align:middle"></span> better &nbsp;<span style="display:inline-block;width:10px;height:10px;background:${BAD};border-radius:2px;vertical-align:middle"></span> worse than ${cmp==='yoy'?'the same month last year':'the month before'}. Hover a cell for the change. Headcounts aren't colored.${!hasPrev && (cmp==='yoy') ? ` ${y-1} numbers aren't available, so nothing is colored.` : !hasPrev ? ` January isn't colored because ${y-1} numbers aren't available.` : ''} `;
-  h += `<p class="small" style="margin-top:6px;color:var(--muted)">${legend}Latest month entered: <b>${esc(tduMonthLabel(latest))}</b>. Stores report a month behind, so the newest month fills in during the following month.${yd.mode==='single' ? ' Top Dog is currently sending only its latest month, so earlier months stay blank until Top Dog sends them.' : ''}</p>`;
+  const sw = c => `<span style="display:inline-block;width:10px;height:10px;box-shadow:inset 0 0 0 2px ${c};border-radius:2px;vertical-align:middle"></span>`;
+  const rings = Object.keys(pageBest).length ? `${sw(RING_GOOD)} best and ${sw(RING_BAD)} worst month of ${y}${at ? `, ${sw(RING_EVER)} best month ever in Top Dog${at.since ? ` (since ${esc(tduMonthLabel(at.since))})` : ''}` : ''}. ` : '';
+  h += `<p class="small" style="margin-top:6px;color:var(--muted)">${legend}${rings}Latest month entered: <b>${esc(tduMonthLabel(latest))}</b>. Stores report a month behind, so the newest month fills in during the following month.${yd.mode==='single' ? ' Top Dog is currently sending only its latest month, so earlier months stay blank until Top Dog sends them.' : ''}</p>`;
   return h;
 }
 function tduMonthLabel(ym){ if(!ym) return ''; const [y,m]=ym.split('-'); return ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'][+m-1]+' '+y; }

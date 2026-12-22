@@ -3598,6 +3598,45 @@ async function tduTeamYear(teamId, year, base){
   tduYearCache.set(key, { at: Date.now(), data });
   return data;
 }
+/* Best and worst month ever for each metric (2026-12-22, coach request): walks back through
+   Top Dog's years until it reaches one with no numbers (floor 2015), and forward to this year.
+   Only possible when Top Dog answers ?year=. Zeros are skipped — they are usually a month the
+   store never entered, not a real result. Cached an hour per team. */
+const tduAllTimeCache = new Map();
+async function tduAllTime(teamId, have){
+  const hit = tduAllTimeCache.get(teamId);
+  if(hit && Date.now() - hit.at < 60 * 60 * 1000) return hit.data;
+  const nowY = new Date().getFullYear();
+  const years = new Map((have || []).filter(Boolean).map(y => [y.year, y]));
+  const hasNums = y => y && (y.months || []).some(m => (m.dashboard || []).some(d => d && d.value !== null && d.value !== undefined && d.value !== ''));
+  const get = async yr => { if(years.has(yr)) return years.get(yr); const d = await tduTeamYear(teamId, yr, null); years.set(yr, d); return d; };
+  const known = [...years.keys()];
+  const lo = known.length ? Math.min(...known) : nowY, hi = known.length ? Math.max(...known) : nowY;
+  for(let yr = hi + 1; yr <= nowY; yr++){ const d = await get(yr); if(!d || d.mode !== 'year') return null; }
+  for(let yr = lo - 1; yr >= 2015; yr--){ const d = await get(yr); if(!d || d.mode !== 'year') return null; if(!hasNums(d)) break; }
+  const out = {}; let first = null, nMonths = 0;
+  for(const y of years.values()){
+    if(!y || y.mode !== 'year') continue;
+    for(const m of y.months || []){
+      let any = false;
+      for(const d of m.dashboard || []){
+        if(!d || d.value === null || d.value === undefined || d.value === '') continue;
+        const v = Number(d.value); if(!isFinite(v) || v === 0) continue;
+        any = true;
+        for(const key of [d.field_id != null ? 'id:' + d.field_id : null, 'name:' + (d.name || '')].filter(Boolean)){
+          const o = out[key] || (out[key] = { max: null, maxMonth: null, min: null, minMonth: null, n: 0 });
+          o.n++;
+          if(o.max === null || v > o.max){ o.max = v; o.maxMonth = m.month; }
+          if(o.min === null || v < o.min){ o.min = v; o.minMonth = m.month; }
+        }
+      }
+      if(any){ nMonths++; if(!first || m.month < first) first = m.month; }
+    }
+  }
+  const data = { fields: out, since: first, months: nMonths };
+  tduAllTimeCache.set(teamId, { at: Date.now(), data });
+  return data;
+}
 route('GET', /^\/api\/clients\/(\d+)\/topdog$/, ['admin','lead','sales','coach'], async (req, res, m) => {
   try{
     const qYear = parseInt(new URL(req.url, 'http://x').searchParams.get('year') || '', 10);
@@ -3622,7 +3661,11 @@ route('GET', /^\/api\/clients\/(\d+)\/topdog$/, ['admin','lead','sales','coach']
         try{ prevYear = await tduTeamYear(t.id, year - 1, null); }catch(e){ console.error('[TDU] prev year', e.message); }
         if(prevYear && prevYear.mode !== 'year') prevYear = null;
       }
-      return { ...t, tdu: r.json, year: yearData, prev_year: prevYear };
+      let allTime = null;
+      if(yearData && yearData.mode === 'year'){
+        try{ allTime = await tduAllTime(t.id, [yearData, prevYear]); }catch(e){ console.error('[TDU] all-time', e.message); }
+      }
+      return { ...t, tdu: r.json, year: yearData, prev_year: prevYear, all_time: allTime };
     }));
     return send(res, 200, { available:true, matched:true, teams });
   }catch(e){
